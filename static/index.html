@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Prism Post — The World Through Your Lens</title>
+  <meta name="description" content="Prism Post is a global, community-driven social news and citizen journalism platform. See It. Share It. Shape It." />
+  <link rel="icon" type="image/svg+xml" href="/static/assets/logo-mark.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <div id="app-root">
+    <!-- Mobile & Tablet Top Header -->
+    <header class="mobile-header">
+      <a href="#home" class="brand-link" data-nav="home">
+        <img src="/static/assets/logo-mark.svg" alt="Prism Post" class="brand-mark" />
+        <div class="brand-text-wrap">
+          <span class="brand-name">PRISM POST</span>
+          <span class="brand-sub">The World Through Your Lens</span>
+        </div>
+      </a>
+      <div class="mobile-header-actions">
+        <select id="mobile-lang-select" class="select select-compact" aria-label="Language">
+          <option value="en">EN</option>
+          <option value="hi">HI</option>
+          <option value="mr">MR</option>
+        </select>
+        <button id="mobile-search-btn" class="icon-btn" title="Search" aria-label="Search">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        </button>
+        <button id="mobile-notif-btn" class="icon-btn badge-anchor" title="Notifications" aria-label="Notifications">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span class="nav-badge hidden" id="mobile-notif-badge">0</span>
+        </button>
+        <button id="mobile-msg-btn" class="icon-btn badge-anchor" title="Messages" aria-label="Messages">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span class="nav-badge hidden" id="mobile-msg-badge">0</span>
+        </button>
+        <button id="mobile-theme-btn" class="icon-btn" title="Toggle theme" aria-label="Toggle theme"></button>
+      </div>
+    </header>
+
+    <!-- Mobile Quick Ecosystem Strip -->
+    <div class="mobile-quick-strip" aria-label="Ecosystem sections">
+      <a href="#pulse" class="strip-pill" data-nav="pulse">Prism Pulse</a>
+      <a href="#map" class="strip-pill" data-nav="map">Prism Map</a>
+      <a href="#stories" class="strip-pill" data-nav="stories">Live Stories</a>
+      <a href="#civic" class="strip-pill" data-nav="civic">Civic Watch</a>
+      <a href="#groups" class="strip-pill" data-nav="groups">Groups</a>
+      <a href="#events" class="strip-pill" data-nav="events">Events &amp; Polls</a>
+      <a href="#locations" class="strip-pill" data-nav="locations">My Locations</a>
+      <a href="#categories" class="strip-pill" data-nav="categories">Categories</a>
+      <a href="#admin" class="strip-pill hidden" id="mobile-admin-link" data-nav="admin">Admin</a>
+    </div>
+
+    <div class="app-shell">
+      <!-- Desktop Left Navigation Sidebar -->
+      <aside class="sidebar" id="sidebar">
+        <div class="sidebar-top">
+          <a href="#home" class="sidebar-brand" data-nav="home">
+            <img src="/static/assets/logo-mark.svg" alt="Prism Post" class="brand-mark-lg" />
+            <div>
+              <div class="brand-name-lg">PRISM POST</div>
+              <div class="brand-tagline-sm">See It. Share It. Shape It.</div>
+            </div>
+          </a>
+
+          <nav class="side-nav" id="side-nav" aria-label="Main navigation">
+            <a href="#home" class="nav-item" data-nav="home">
+              <span class="nav-icon" data-icon="home"></span><span>Home</span>
+            </a>
+            <a href="#pulse" class="nav-item" data-nav="pulse">
+              <span class="nav-icon" data-icon="activity"></span><span>Prism Pulse</span>
+            </a>
+            <a href="#map" class="nav-item" data-nav="map">
+              <span class="nav-icon" data-icon="map"></span><span>Prism Map</span>
+            </a>
+            <a href="#stories" class="nav-item" data-nav="stories">
+              <span class="nav-icon" data-icon="radio"></span><span>Live Stories</span>
+            </a>
+            <a href="#explore" class="nav-item" data-nav="explore">
+              <span class="nav-icon" data-icon="compass"></span><span>Explore</span>
+            </a>
+            <a href="#nearby" class="nav-item" data-nav="nearby">
+              <span class="nav-icon" data-icon="map-pin"></span><span>Nearby</span>
+            </a>
+            <a href="#locations" class="nav-item" data-nav="locations">
+              <span class="nav-icon" data-icon="bookmark"></span><span>My Locations</span>
+            </a>
+            <a href="#civic" class="nav-item" data-nav="civic">
+              <span class="nav-icon" data-icon="wrench"></span><span>Civic Watch</span>
+            </a>
+            <a href="#groups" class="nav-item" data-nav="groups">
+              <span class="nav-icon" data-icon="users"></span><span>Groups</span>
+            </a>
+            <a href="#events" class="nav-item" data-nav="events">
+              <span class="nav-icon" data-icon="calendar"></span><span>Events &amp; Polls</span>
+            </a>
+            <a href="#categories" class="nav-item" data-nav="categories">
+              <span class="nav-icon" data-icon="grid"></span><span>Categories</span>
+            </a>
+            <a href="#search" class="nav-item" data-nav="search">
+              <span class="nav-icon" data-icon="search"></span><span>Search</span>
+            </a>
+            <a href="#notifications" class="nav-item badge-anchor" data-nav="notifications">
+              <span class="nav-icon" data-icon="bell"></span><span>Notifications</span>
+              <span class="nav-badge hidden" id="side-notif-badge">0</span>
+            </a>
+            <a href="#messages" class="nav-item badge-anchor" data-nav="messages">
+              <span class="nav-icon" data-icon="message"></span><span>Messages</span>
+              <span class="nav-badge hidden" id="side-msg-badge">0</span>
+            </a>
+            <a href="#profile" class="nav-item" data-nav="profile">
+              <span class="nav-icon" data-icon="user"></span><span>Profile</span>
+            </a>
+            <a href="#admin" class="nav-item hidden" id="side-admin-link" data-nav="admin">
+              <span class="nav-icon" data-icon="shield"></span><span>Moderation &amp; Admin</span>
+            </a>
+          </nav>
+
+          <button class="btn btn-primary btn-create-cta" id="sidebar-create-btn">
+            <span data-icon="plus"></span>
+            <span>Create Post</span>
+          </button>
+        </div>
+
+        <div class="sidebar-bottom">
+          <div class="sidebar-controls">
+            <button class="btn btn-ghost btn-sm" id="desktop-theme-btn">Theme</button>
+            <button class="btn btn-ghost btn-sm" id="sidebar-location-btn">Mumbai</button>
+            <select id="desktop-lang-select" class="select select-compact" aria-label="Language" title="Preferred language">
+              <option value="en">EN</option>
+              <option value="hi">HI</option>
+              <option value="mr">MR</option>
+            </select>
+          </div>
+          <div id="sidebar-auth-box" class="sidebar-auth-box"></div>
+        </div>
+      </aside>
+
+      <!-- Main View Area -->
+      <main class="main-content" id="main-content">
+        <div id="verification-banner" class="verify-banner hidden"></div>
+        <div id="page-container"></div>
+      </main>
+
+      <!-- Desktop Contextual Right Rail -->
+      <aside class="right-rail" id="right-rail">
+        <div class="rail-card">
+          <div class="rail-search-wrap">
+            <input type="search" id="quick-search-input" class="input" placeholder="Search news, stories, civic, groups..." />
+          </div>
+          <div class="rail-location-row">
+            <div>
+              <div class="text-xs text-muted">Active Coverage Area</div>
+              <strong id="rail-active-location">Mumbai</strong>
+            </div>
+            <button class="btn btn-outline btn-xs" id="rail-change-loc-btn">Change</button>
+          </div>
+        </div>
+
+        <div class="rail-card" id="rail-trending-box">
+          <h3 class="rail-title">Trending in Mumbai &amp; Palghar</h3>
+          <div id="rail-trending-list" class="rail-list">Loading...</div>
+        </div>
+
+        <div class="rail-card">
+          <h3 class="rail-title">Quick Categories</h3>
+          <div id="rail-categories-list" class="chip-cloud"></div>
+        </div>
+
+        <div class="rail-footer text-xs text-muted">
+          <strong>Prism Post</strong> &middot; The World Through Your Lens.<br />
+          Mumbai &amp; Palghar District Priority Coverage &middot; Global Community Network
+        </div>
+      </aside>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile navigation">
+      <a href="#home" class="mnav-item" data-nav="home"><span data-icon="home"></span><small>Home</small></a>
+      <a href="#map" class="mnav-item" data-nav="map"><span data-icon="map"></span><small>Map</small></a>
+      <button class="mnav-create" id="mobile-create-btn" aria-label="Create Post"><span data-icon="plus"></span></button>
+      <a href="#pulse" class="mnav-item" data-nav="pulse"><span data-icon="activity"></span><small>Pulse</small></a>
+      <a href="#profile" class="mnav-item" data-nav="profile"><span data-icon="user"></span><small>Profile</small></a>
+    </nav>
+  </div>
+
+  <!-- Reusable Modal & Toast Roots -->
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+  <div id="lightbox-root" class="lightbox hidden"></div>
+  <div id="toast-root" class="toast-root"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 260 64" fill="none" role="img" aria-label="Prism Post full logo">
+  <defs>
+    <linearGradient id="ppFullGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="52%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="ppFullFacet" x1="32" y1="6" x2="54" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="url(#ppFullGrad)"/>
+  <polygon points="32,4 56,18 32,32" fill="url(#ppFullFacet)"/>
+  <polygon points="8,46 32,60 32,32" fill="#0F172A" fill-opacity="0.16"/>
+  <path d="M18 46V19L30 13L30 29L22.5 33" stroke="#FFFFFF" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M33.5 51V24L45.5 18L45.5 34L38 38" stroke="#FFFFFF" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="32" y1="4" x2="32" y2="60" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+  <text x="72" y="34" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="22" font-weight="800" letter-spacing="1.4" fill="currentColor">PRISM POST</text>
+  <text x="73" y="50" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.4" fill="#0D9488">THE WORLD THROUGH YOUR LENS</text>
+</svg>

@@ -1,0 +1,1359 @@
+import re
+from typing import Any
+
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from app.database import db_session, new_id, rows_to_dicts
+from app.security import get_current_user, require_role, require_user, utc_now_iso
+from app.services_ai import (
+    answer_story_context,
+    detect_duplicate_reports,
+    suggest_category,
+    summarize_live_story,
+    translate_content,
+)
+from app.utils import create_notification, enrich_posts, save_uploaded_media
+
+
+def _slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.strip().lower()).strip("-")
+    return s or new_id()[:8]
+
+
+# ---------------- LIVE STORIES (DEVELOPING NEWS) ---------------- #
+
+async def list_or_create_stories(request: Request):
+    if request.method == "GET":
+        qp = request.query_params
+        loc_id = qp.get("location_id", "").strip()
+        cat_id = qp.get("category_id", "").strip()
+        status = qp.get("status", "").strip()
+        q = qp.get("q", "").strip()
+        saved_only = qp.get("saved") == "1"
+        with db_session() as conn:
+            viewer = get_current_user(conn, request)
+            viewer_id = viewer["id"] if viewer else ""
+            where = ["ls.is_removed = 0"]
+            params: list[Any] = [viewer_id, viewer_id]
+            if loc_id:
+                where.append("(ls.location_id = ? OR l.parent_id = ?)")
+                params.extend([loc_id, loc_id])
+            if cat_id:
+                where.append("ls.category_id = ?")
+                params.append(cat_id)
+            if status in {"developing", "monitoring", "resolved", "archived"}:
+                where.append("ls.status = ?")
+                params.append(status)
+            if q:
+                like_q = f"%{q}%"
+                where.append("(ls.title LIKE ? OR ls.summary LIKE ? OR l.name LIKE ?)")
+                params.extend([like_q, like_q, like_q])
+            if saved_only:
+                if not viewer_id:
+                    return JSONResponse({"stories": []})
+                where.append("EXISTS(SELECT 1 FROM saved_stories ss2 WHERE ss2.story_id = ls.id AND ss2.user_id = ?)")
+                params.append(viewer_id)
+
+            rows = conn.execute(
+                f"""
+                SELECT ls.*, c.name AS category_name, c.color AS category_color,
+                       l.name AS location_name, l.district AS location_district,
+                       u.username AS creator_username, p.display_name AS creator_display_name,
+                       EXISTS(SELECT 1 FROM story_follows sf WHERE sf.story_id = ls.id AND sf.user_id = ?) AS is_following,
+                       EXISTS(SELECT 1 FROM saved_stories ss WHERE ss.story_id = ls.id AND ss.user_id = ?) AS is_saved
+                FROM live_stories ls
+                JOIN categories c ON c.id = ls.category_id
+                JOIN locations l ON l.id = ls.location_id
+                JOIN users u ON u.id = ls.created_by
+                JOIN profiles p ON p.user_id = u.id
+                WHERE {' AND '.join(where)}
+                ORDER BY ls.is_breaking DESC, ls.updated_at DESC
+                LIMIT 40
+                """,
+                params,
+            ).fetchall()
+            stories = []
+            for r in rows:
+                d = dict(r)
+                d["is_following"] = bool(d["is_following"])
+                d["is_saved"] = bool(d["is_saved"])
+                d["is_breaking"] = bool(d["is_breaking"])
+                stories.append(d)
+            return JSONResponse({"stories": stories})
+
+    # POST create live story (optionally from existing post_id)
+    body = await request.json()
+    title = str(body.get("title", "")).strip()
+    summary = str(body.get("summary", "")).strip()
+    category_id = str(body.get("category_id", "")).strip()
+    location_id = str(body.get("location_id", "")).strip()
+    post_id = body.get("post_id")
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        seed_post = None
+        if post_id:
+            seed_post = conn.execute("SELECT * FROM posts WHERE id = ? AND visibility <> 'removed'", (post_id,)).fetchone()
+            if not seed_post:
+                raise HTTPException(status_code=404, detail="Source post not found.")
+            title = title or seed_post["caption"]
+            summary = summary or seed_post["description"] or seed_post["caption"]
+            category_id = category_id or seed_post["category_id"]
+            location_id = location_id or seed_post["location_id"]
+
+        if not title or len(title) > 200:
+            raise HTTPException(status_code=400, detail="Story title (1-200 chars) is required.")
+        if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (category_id,)).fetchone():
+            raise HTTPException(status_code=400, detail="Invalid category.")
+        if not conn.execute("SELECT 1 FROM locations WHERE id = ?", (location_id,)).fetchone():
+            raise HTTPException(status_code=400, detail="Invalid location.")
+
+        # Duplicate check unless force_create=True
+        if not body.get("force_create"):
+            dup_check = detect_duplicate_reports(conn, title, summary, location_id, category_id)
+            if dup_check["matching_stories"]:
+                return JSONResponse(
+                    {
+                        "duplicate_warning": True,
+                        "message": "A similar developing story already exists in this area. Consider adding an update to it instead.",
+                        "matching_stories": dup_check["matching_stories"],
+                    },
+                    status_code=409,
+                )
+
+        sid = new_id()
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO live_stories (id, title, summary, category_id, location_id, created_by, status, updates_count, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'developing', ?, ?, ?)
+            """,
+            (sid, title, summary[:1500], category_id, location_id, user["id"], 1 if seed_post else 0, now, now),
+        )
+        conn.execute("INSERT OR IGNORE INTO story_follows (user_id, story_id) VALUES (?, ?)", (user["id"], sid))
+        conn.execute("UPDATE live_stories SET followers_count = 1 WHERE id = ?", (sid,))
+
+        if seed_post:
+            media_row = conn.execute("SELECT url, media_type FROM post_media WHERE post_id = ? ORDER BY sort_order ASC LIMIT 1", (seed_post["id"],)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO story_updates (id, story_id, post_id, contributor_id, update_type, headline, body, media_url, media_type, verification_status, created_at)
+                VALUES (?, ?, ?, ?, 'report', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_id(), sid, seed_post["id"], seed_post["author_id"], seed_post["caption"],
+                    seed_post["description"], media_row["url"] if media_row else "",
+                    media_row["media_type"] if media_row else "", seed_post["verification_status"], now,
+                ),
+            )
+            conn.execute("UPDATE posts SET story_id = ? WHERE id = ?", (sid, seed_post["id"]))
+
+        return JSONResponse({"story_id": sid}, status_code=201)
+
+
+async def get_story_detail(request: Request):
+    sid = request.path_params["story_id"]
+    with db_session() as conn:
+        viewer = get_current_user(conn, request)
+        viewer_id = viewer["id"] if viewer else ""
+        row = conn.execute(
+            """
+            SELECT ls.*, c.name AS category_name, c.color AS category_color,
+                   l.name AS location_name, l.district AS location_district,
+                   u.username AS creator_username, p.display_name AS creator_display_name,
+                   EXISTS(SELECT 1 FROM story_follows sf WHERE sf.story_id = ls.id AND sf.user_id = ?) AS is_following,
+                   EXISTS(SELECT 1 FROM saved_stories ss WHERE ss.story_id = ls.id AND ss.user_id = ?) AS is_saved
+            FROM live_stories ls
+            JOIN categories c ON c.id = ls.category_id
+            JOIN locations l ON l.id = ls.location_id
+            JOIN users u ON u.id = ls.created_by
+            JOIN profiles p ON p.user_id = u.id
+            WHERE ls.id = ? AND ls.is_removed = 0
+            """,
+            (viewer_id, viewer_id, sid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Live story not found.")
+
+        updates = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT su.*, u.username AS contributor_username, p.display_name AS contributor_display_name,
+                       p.is_verified_badge AS contributor_verified_badge
+                FROM story_updates su
+                JOIN users u ON u.id = su.contributor_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE su.story_id = ? AND su.is_removed = 0
+                ORDER BY su.created_at ASC
+                """,
+                (sid,),
+            ).fetchall()
+        )
+        story = dict(row)
+        story["is_following"] = bool(story["is_following"])
+        story["is_saved"] = bool(story["is_saved"])
+        story["is_breaking"] = bool(story["is_breaking"])
+        return JSONResponse({"story": story, "updates": updates})
+
+
+async def add_story_update(request: Request):
+    sid = request.path_params["story_id"]
+    ct = (request.headers.get("content-type") or "").lower()
+    media_url = ""
+    media_type = ""
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        headline = str(form.get("headline", "")).strip()
+        body_text = str(form.get("body", "")).strip()
+        update_type = str(form.get("update_type", "observation")).strip()
+        post_id = str(form.get("post_id", "")).strip() or None
+        media_file = form.get("media")
+        if media_file and hasattr(media_file, "filename") and media_file.filename:
+            saved = await save_uploaded_media(media_file)
+            media_url = saved["url"]
+            media_type = saved["media_type"]
+    else:
+        body = await request.json()
+        headline = str(body.get("headline", "")).strip()
+        body_text = str(body.get("body", "")).strip()
+        update_type = str(body.get("update_type", "observation")).strip()
+        post_id = body.get("post_id")
+
+    if update_type not in {"report", "photo", "video", "traffic", "observation", "official"}:
+        update_type = "observation"
+    if not headline or len(headline) > 240:
+        raise HTTPException(status_code=400, detail="Update headline (1-240 chars) is required.")
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        story = conn.execute("SELECT * FROM live_stories WHERE id = ? AND is_removed = 0", (sid,)).fetchone()
+        if not story:
+            raise HTTPException(status_code=404, detail="Live story not found.")
+
+        if update_type == "official" and user["role"] not in {"moderator", "admin"}:
+            raise HTTPException(status_code=403, detail="Only moderators or administrators can mark an update as an official announcement.")
+
+        uid = new_id()
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO story_updates (id, story_id, post_id, contributor_id, update_type, headline, body, media_url, media_type, verification_status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'community_submitted', ?)
+            """,
+            (uid, sid, post_id, user["id"], update_type, headline, body_text[:2500], media_url, media_type, now),
+        )
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM story_updates WHERE story_id = ? AND is_removed = 0", (sid,)).fetchone()["c"]
+        conn.execute("UPDATE live_stories SET updates_count = ?, updated_at = ? WHERE id = ?", (cnt, now, sid))
+
+        followers = conn.execute("SELECT user_id FROM story_follows WHERE story_id = ? AND user_id <> ?", (sid, user["id"])).fetchall()
+        for f in followers:
+            create_notification(
+                conn,
+                f["user_id"],
+                "story_update",
+                f"Live Story Update: {story['title'][:60]}",
+                headline[:120],
+                actor_id=user["id"],
+                link_url=f"#stories/{sid}",
+            )
+        return JSONResponse({"update_id": uid, "updates_count": cnt}, status_code=201)
+
+
+async def toggle_story_follow(request: Request):
+    sid = request.path_params["story_id"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        if not conn.execute("SELECT 1 FROM live_stories WHERE id = ?", (sid,)).fetchone():
+            raise HTTPException(status_code=404, detail="Story not found.")
+        if request.method == "POST":
+            conn.execute("INSERT OR IGNORE INTO story_follows (user_id, story_id) VALUES (?, ?)", (user["id"], sid))
+            following = True
+        else:
+            conn.execute("DELETE FROM story_follows WHERE user_id = ? AND story_id = ?", (user["id"], sid))
+            following = False
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM story_follows WHERE story_id = ?", (sid,)).fetchone()["c"]
+        conn.execute("UPDATE live_stories SET followers_count = ? WHERE id = ?", (cnt, sid))
+        return JSONResponse({"following": following, "followers_count": cnt})
+
+
+async def toggle_story_save(request: Request):
+    sid = request.path_params["story_id"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        if request.method == "POST":
+            conn.execute("INSERT OR IGNORE INTO saved_stories (user_id, story_id) VALUES (?, ?)", (user["id"], sid))
+            return JSONResponse({"saved": True})
+        conn.execute("DELETE FROM saved_stories WHERE user_id = ? AND story_id = ?", (user["id"], sid))
+        return JSONResponse({"saved": False})
+
+
+async def story_ai_summary(request: Request):
+    sid = request.path_params["story_id"]
+    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+    lang = str(body.get("language", "en")).lower()
+    with db_session() as conn:
+        res = await summarize_live_story(conn, sid, lang)
+        if "error" in res:
+            raise HTTPException(status_code=404, detail=res["error"])
+        return JSONResponse(res)
+
+
+async def story_ai_ask(request: Request):
+    sid = request.path_params["story_id"]
+    body = await request.json()
+    question = str(body.get("question", "")).strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Please enter a question.")
+    with db_session() as conn:
+        if not conn.execute("SELECT 1 FROM live_stories WHERE id = ? AND is_removed = 0", (sid,)).fetchone():
+            raise HTTPException(status_code=404, detail="Story not found.")
+        res = await answer_story_context(conn, sid, question)
+        return JSONResponse(res)
+
+
+# ---------------- PRISM PULSE (LIVE COMMUNITY DASHBOARD) ---------------- #
+
+async def prism_pulse(request: Request):
+    selected_loc = request.query_params.get("location_id", "loc-mumbai").strip()
+    with db_session() as conn:
+        viewer = get_current_user(conn, request)
+
+        base_sql = """
+            SELECT ps.*, u.username AS author_username, pr.display_name AS author_display_name,
+                   pr.avatar_url AS author_avatar_url, pr.is_verified_badge AS author_verified_badge,
+                   c.name AS category_name, c.slug AS category_slug, c.color AS category_color,
+                   l.name AS location_name, l.slug AS location_slug, l.district AS location_district,
+                   l.state AS location_state, l.country AS location_country,
+                   l.latitude AS location_latitude, l.longitude AS location_longitude
+            FROM posts ps
+            JOIN users u ON u.id = ps.author_id
+            JOIN profiles pr ON pr.user_id = u.id
+            JOIN categories c ON c.id = ps.category_id
+            JOIN locations l ON l.id = ps.location_id
+            WHERE u.is_banned = 0 AND ps.visibility = 'public'
+        """
+
+        mumbai_pulse = enrich_posts(
+            conn,
+            conn.execute(f"{base_sql} AND (l.id = 'loc-mumbai' OR l.parent_id = 'loc-mumbai') ORDER BY ps.created_at DESC LIMIT 5").fetchall(),
+            viewer,
+        )
+        palghar_pulse = enrich_posts(
+            conn,
+            conn.execute(f"{base_sql} AND l.district = 'Palghar' ORDER BY ps.created_at DESC LIMIT 5").fetchall(),
+            viewer,
+        )
+        nearby_pulse = enrich_posts(
+            conn,
+            conn.execute(
+                f"{base_sql} AND (l.id = ? OR l.parent_id = ?) ORDER BY ps.created_at DESC LIMIT 5",
+                (selected_loc, selected_loc),
+            ).fetchall(),
+            viewer,
+        )
+        global_pulse = enrich_posts(
+            conn,
+            conn.execute(f"{base_sql} ORDER BY (ps.likes_count * 2 + ps.comments_count * 3 + ps.shares_count * 4) DESC, ps.created_at DESC LIMIT 5").fetchall(),
+            viewer,
+        )
+
+        stories = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT ls.*, l.name AS location_name, c.name AS category_name
+                FROM live_stories ls
+                JOIN locations l ON l.id = ls.location_id
+                JOIN categories c ON c.id = ls.category_id
+                WHERE ls.is_removed = 0
+                ORDER BY ls.is_breaking DESC, ls.updated_at DESC
+                LIMIT 6
+                """
+            ).fetchall()
+        )
+        civic_issues = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT ci.*, l.name AS location_name
+                FROM civic_issues ci
+                JOIN locations l ON l.id = ci.location_id
+                WHERE ci.is_removed = 0 AND ci.status <> 'resolved'
+                ORDER BY ci.support_count DESC, ci.created_at DESC
+                LIMIT 6
+                """
+            ).fetchall()
+        )
+        upcoming_events = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT e.*, l.name AS location_name, c.name AS category_name
+                FROM events e
+                JOIN locations l ON l.id = e.location_id
+                JOIN categories c ON c.id = e.category_id
+                WHERE e.moderation_status = 'approved'
+                ORDER BY e.starts_at ASC
+                LIMIT 6
+                """
+            ).fetchall()
+        )
+        trending_topics = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT h.tag, COUNT(ph.post_id) AS posts_count
+                FROM hashtags h
+                JOIN post_hashtags ph ON ph.hashtag_id = h.id
+                JOIN posts p ON p.id = ph.post_id
+                WHERE p.visibility = 'public'
+                GROUP BY h.id
+                ORDER BY posts_count DESC
+                LIMIT 10
+                """
+            ).fetchall()
+        )
+        trending_locations = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT l.id, l.name, l.district, COUNT(p.id) AS posts_count
+                FROM locations l
+                JOIN posts p ON p.location_id = l.id AND p.visibility = 'public'
+                GROUP BY l.id
+                ORDER BY posts_count DESC
+                LIMIT 8
+                """
+            ).fetchall()
+        )
+        followed_updates = []
+        if viewer:
+            followed_updates = enrich_posts(
+                conn,
+                conn.execute(
+                    f"""{base_sql} AND EXISTS(
+                        SELECT 1 FROM location_follows lf WHERE lf.user_id = ? AND (lf.location_id = ps.location_id OR lf.location_id = l.parent_id)
+                    ) ORDER BY ps.created_at DESC LIMIT 6""",
+                    (viewer["id"],),
+                ).fetchall(),
+                viewer,
+            )
+
+        return JSONResponse(
+            {
+                "mumbai_pulse": mumbai_pulse,
+                "palghar_pulse": palghar_pulse,
+                "nearby_pulse": nearby_pulse,
+                "global_pulse": global_pulse,
+                "developing_stories": stories,
+                "civic_issues": civic_issues,
+                "upcoming_events": upcoming_events,
+                "trending_topics": trending_topics,
+                "trending_locations": trending_locations,
+                "followed_updates": followed_updates,
+            }
+        )
+
+
+# ---------------- COMMUNITY GROUPS ---------------- #
+
+async def list_or_create_groups(request: Request):
+    if request.method == "GET":
+        qp = request.query_params
+        q = qp.get("q", "").strip()
+        loc_id = qp.get("location_id", "").strip()
+        mine = qp.get("mine") == "1"
+        with db_session() as conn:
+            viewer = get_current_user(conn, request)
+            viewer_id = viewer["id"] if viewer else ""
+            where = ["g.is_removed = 0"]
+            params: list[Any] = [viewer_id]
+            if q:
+                like_q = f"%{q}%"
+                where.append("(g.name LIKE ? OR g.description LIKE ?)")
+                params.extend([like_q, like_q])
+            if loc_id:
+                where.append("g.location_id = ?")
+                params.append(loc_id)
+            if mine:
+                if not viewer_id:
+                    return JSONResponse({"groups": []})
+                where.append("EXISTS(SELECT 1 FROM group_members gm2 WHERE gm2.group_id = g.id AND gm2.user_id = ? AND gm2.status = 'active')")
+                params.append(viewer_id)
+
+            rows = conn.execute(
+                f"""
+                SELECT g.*, l.name AS location_name, c.name AS category_name,
+                       (SELECT gm.status FROM group_members gm WHERE gm.group_id = g.id AND gm.user_id = ?) AS my_membership_status
+                FROM community_groups g
+                LEFT JOIN locations l ON l.id = g.location_id
+                LEFT JOIN categories c ON c.id = g.category_id
+                WHERE {' AND '.join(where)}
+                ORDER BY g.members_count DESC, g.created_at DESC
+                """,
+                params,
+            ).fetchall()
+            return JSONResponse({"groups": rows_to_dicts(rows)})
+
+    body = await request.json()
+    name = str(body.get("name", "")).strip()
+    desc = str(body.get("description", "")).strip()[:1000]
+    privacy = str(body.get("privacy", "public")).strip()
+    location_id = body.get("location_id") or None
+    category_id = body.get("category_id") or None
+    if not name or len(name) > 80:
+        raise HTTPException(status_code=400, detail="Group name (1-80 chars) is required.")
+    if privacy not in {"public", "private"}:
+        privacy = "public"
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        if conn.execute("SELECT 1 FROM community_groups WHERE LOWER(name) = LOWER(?)", (name,)).fetchone():
+            raise HTTPException(status_code=409, detail="A community group with this name already exists.")
+        gid = new_id()
+        slug = _slugify(name)
+        if conn.execute("SELECT 1 FROM community_groups WHERE slug = ?", (slug,)).fetchone():
+            slug = f"{slug}-{gid[:4]}"
+        conn.execute(
+            """
+            INSERT INTO community_groups (id, name, slug, description, privacy, location_id, category_id, created_by, members_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (gid, name, slug, desc, privacy, location_id, category_id, user["id"]),
+        )
+        conn.execute(
+            "INSERT INTO group_members (group_id, user_id, role, status) VALUES (?, ?, 'admin', 'active')",
+            (gid, user["id"]),
+        )
+        return JSONResponse({"group_id": gid}, status_code=201)
+
+
+async def group_detail(request: Request):
+    gid = request.path_params["group_id"]
+    with db_session() as conn:
+        viewer = get_current_user(conn, request)
+        viewer_id = viewer["id"] if viewer else ""
+        group = conn.execute(
+            """
+            SELECT g.*, l.name AS location_name, c.name AS category_name
+            FROM community_groups g
+            LEFT JOIN locations l ON l.id = g.location_id
+            LEFT JOIN categories c ON c.id = g.category_id
+            WHERE g.id = ? AND g.is_removed = 0
+            """,
+            (gid,),
+        ).fetchone()
+        if not group:
+            raise HTTPException(status_code=404, detail="Community group not found.")
+
+        membership = (
+            conn.execute("SELECT role, status FROM group_members WHERE group_id = ? AND user_id = ?", (gid, viewer_id)).fetchone()
+            if viewer_id
+            else None
+        )
+        is_active_member = membership is not None and membership["status"] == "active"
+        is_platform_mod = viewer is not None and viewer["role"] in {"moderator", "admin"}
+
+        if group["privacy"] == "private" and not is_active_member and not is_platform_mod:
+            return JSONResponse(
+                {
+                    "group": dict(group),
+                    "my_membership": dict(membership) if membership else None,
+                    "restricted": True,
+                    "posts": [],
+                    "members": [],
+                    "polls": [],
+                }
+            )
+
+        posts = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT gp.*, u.username AS author_username, p.display_name AS author_display_name, p.avatar_url AS author_avatar_url
+                FROM group_posts gp
+                JOIN users u ON u.id = gp.author_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE gp.group_id = ? AND gp.is_removed = 0
+                ORDER BY gp.is_pinned DESC, gp.created_at DESC
+                LIMIT 50
+                """,
+                (gid,),
+            ).fetchall()
+        )
+        for gp in posts:
+            gp["replies"] = rows_to_dicts(
+                conn.execute(
+                    """
+                    SELECT gd.*, u.username AS author_username, p.display_name AS author_display_name
+                    FROM group_discussions gd
+                    JOIN users u ON u.id = gd.author_id
+                    JOIN profiles p ON p.user_id = u.id
+                    WHERE gd.group_post_id = ? AND gd.is_removed = 0
+                    ORDER BY gd.created_at ASC
+                    """,
+                    (gp["id"],),
+                ).fetchall()
+            )
+        members = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT gm.user_id, gm.role, gm.status, gm.joined_at, u.username, p.display_name, p.avatar_url
+                FROM group_members gm
+                JOIN users u ON u.id = gm.user_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE gm.group_id = ?
+                ORDER BY CASE gm.role WHEN 'admin' THEN 0 WHEN 'moderator' THEN 1 ELSE 2 END, gm.joined_at ASC
+                """,
+                (gid,),
+            ).fetchall()
+        )
+        polls = _fetch_polls(conn, viewer_id, group_id=gid)
+        return JSONResponse(
+            {
+                "group": dict(group),
+                "my_membership": dict(membership) if membership else None,
+                "restricted": False,
+                "posts": posts,
+                "members": members,
+                "polls": polls,
+            }
+        )
+
+
+async def join_or_leave_group(request: Request):
+    gid = request.path_params["group_id"]
+    action = request.path_params["action"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        group = conn.execute("SELECT * FROM community_groups WHERE id = ? AND is_removed = 0", (gid,)).fetchone()
+        if not group:
+            raise HTTPException(status_code=404, detail="Group not found.")
+
+        if action == "join":
+            existing = conn.execute("SELECT status FROM group_members WHERE group_id = ? AND user_id = ?", (gid, user["id"])).fetchone()
+            if existing and existing["status"] == "banned":
+                raise HTTPException(status_code=403, detail="You are banned from this group.")
+            new_status = "pending" if group["privacy"] == "private" else "active"
+            conn.execute(
+                """
+                INSERT INTO group_members (group_id, user_id, role, status)
+                VALUES (?, ?, 'member', ?)
+                ON CONFLICT(group_id, user_id) DO UPDATE SET status = excluded.status
+                """,
+                (gid, user["id"], new_status),
+            )
+        else:
+            conn.execute("DELETE FROM group_members WHERE group_id = ? AND user_id = ?", (gid, user["id"]))
+
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM group_members WHERE group_id = ? AND status = 'active'", (gid,)).fetchone()["c"]
+        conn.execute("UPDATE community_groups SET members_count = ? WHERE id = ?", (cnt, gid))
+        return JSONResponse({"members_count": cnt, "action": action})
+
+
+async def create_group_post(request: Request):
+    gid = request.path_params["group_id"]
+    body = await request.json()
+    title = str(body.get("title", "")).strip()
+    text = str(body.get("body", "")).strip()
+    post_type = str(body.get("post_type", "discussion")).strip()
+    is_pinned = bool(body.get("is_pinned", False))
+    if not title or len(title) > 200:
+        raise HTTPException(status_code=400, detail="Post title (1-200 chars) is required.")
+    if post_type not in {"post", "discussion", "announcement"}:
+        post_type = "discussion"
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        mem = conn.execute("SELECT role, status FROM group_members WHERE group_id = ? AND user_id = ?", (gid, user["id"])).fetchone()
+        if not mem or mem["status"] != "active":
+            raise HTTPException(status_code=403, detail="Join the group before posting.")
+        if (post_type == "announcement" or is_pinned) and mem["role"] not in {"admin", "moderator"}:
+            raise HTTPException(status_code=403, detail="Only group admins/moderators can post pinned announcements.")
+
+        pid = new_id()
+        conn.execute(
+            """
+            INSERT INTO group_posts (id, group_id, author_id, post_type, title, body, is_pinned)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (pid, gid, user["id"], post_type, title, text[:3000], int(is_pinned)),
+        )
+        return JSONResponse({"id": pid}, status_code=201)
+
+
+async def add_group_reply(request: Request):
+    gp_id = request.path_params["gp_id"]
+    body = await request.json()
+    text = str(body.get("body", "")).strip()
+    if not text or len(text) > 1500:
+        raise HTTPException(status_code=400, detail="Reply must be 1-1500 characters.")
+    with db_session() as conn:
+        user = require_user(conn, request)
+        gp = conn.execute("SELECT group_id FROM group_posts WHERE id = ? AND is_removed = 0", (gp_id,)).fetchone()
+        if not gp:
+            raise HTTPException(status_code=404, detail="Group post not found.")
+        mem = conn.execute("SELECT status FROM group_members WHERE group_id = ? AND user_id = ?", (gp["group_id"], user["id"])).fetchone()
+        if not mem or mem["status"] != "active":
+            raise HTTPException(status_code=403, detail="Only active group members can reply.")
+        rid = new_id()
+        conn.execute(
+            "INSERT INTO group_discussions (id, group_post_id, author_id, body) VALUES (?, ?, ?, ?)",
+            (rid, gp_id, user["id"], text),
+        )
+        return JSONResponse({"id": rid}, status_code=201)
+
+
+async def manage_group_member(request: Request):
+    gid = request.path_params["group_id"]
+    target_uid = request.path_params["user_id"]
+    body = await request.json()
+    action = str(body.get("action", "")).strip()
+    with db_session() as conn:
+        user = require_user(conn, request)
+        mem = conn.execute("SELECT role FROM group_members WHERE group_id = ? AND user_id = ? AND status = 'active'", (gid, user["id"])).fetchone()
+        if (not mem or mem["role"] not in {"admin", "moderator"}) and user["role"] not in {"moderator", "admin"}:
+            raise HTTPException(status_code=403, detail="Group admin/moderator permission required.")
+        if action == "approve":
+            conn.execute("UPDATE group_members SET status = 'active' WHERE group_id = ? AND user_id = ?", (gid, target_uid))
+        elif action == "ban":
+            conn.execute("UPDATE group_members SET status = 'banned' WHERE group_id = ? AND user_id = ?", (gid, target_uid))
+        elif action == "remove":
+            conn.execute("DELETE FROM group_members WHERE group_id = ? AND user_id = ?", (gid, target_uid))
+        elif action == "promote":
+            conn.execute("UPDATE group_members SET role = 'moderator' WHERE group_id = ? AND user_id = ?", (gid, target_uid))
+        else:
+            raise HTTPException(status_code=400, detail="Unsupported member management action.")
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM group_members WHERE group_id = ? AND status = 'active'", (gid,)).fetchone()["c"]
+        conn.execute("UPDATE community_groups SET members_count = ? WHERE id = ?", (cnt, gid))
+        return JSONResponse({"ok": True, "members_count": cnt})
+
+
+async def delete_group_post(request: Request):
+    gp_id = request.path_params["gp_id"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        gp = conn.execute("SELECT * FROM group_posts WHERE id = ?", (gp_id,)).fetchone()
+        if not gp:
+            raise HTTPException(status_code=404, detail="Group post not found.")
+        mem = conn.execute("SELECT role FROM group_members WHERE group_id = ? AND user_id = ? AND status = 'active'", (gp["group_id"], user["id"])).fetchone()
+        is_grp_mod = mem is not None and mem["role"] in {"admin", "moderator"}
+        if gp["author_id"] != user["id"] and not is_grp_mod and user["role"] not in {"moderator", "admin"}:
+            raise HTTPException(status_code=403, detail="Insufficient permissions.")
+        conn.execute("UPDATE group_posts SET is_removed = 1 WHERE id = ?", (gp_id,))
+        return JSONResponse({"deleted": True})
+
+
+# ---------------- CIVIC WATCH (PUBLIC ISSUE TRACKER) ---------------- #
+
+async def list_or_create_civic_issues(request: Request):
+    if request.method == "GET":
+        qp = request.query_params
+        loc_id = qp.get("location_id", "").strip()
+        issue_type = qp.get("issue_type", "").strip()
+        status = qp.get("status", "").strip()
+        q = qp.get("q", "").strip()
+        with db_session() as conn:
+            viewer = get_current_user(conn, request)
+            viewer_id = viewer["id"] if viewer else ""
+            where = ["ci.is_removed = 0"]
+            params: list[Any] = [viewer_id, viewer_id]
+            if loc_id:
+                where.append("(ci.location_id = ? OR l.parent_id = ?)")
+                params.extend([loc_id, loc_id])
+            if issue_type:
+                where.append("ci.issue_type = ?")
+                params.append(issue_type)
+            if status:
+                where.append("ci.status = ?")
+                params.append(status)
+            if q:
+                like_q = f"%{q}%"
+                where.append("(ci.title LIKE ? OR ci.description LIKE ? OR ci.location_label LIKE ? OR l.name LIKE ?)")
+                params.extend([like_q, like_q, like_q, like_q])
+            rows = conn.execute(
+                f"""
+                SELECT ci.*, l.name AS location_name, l.district AS location_district,
+                       u.username AS reporter_username, p.display_name AS reporter_display_name,
+                       EXISTS(SELECT 1 FROM civic_issue_support cis WHERE cis.issue_id = ci.id AND cis.user_id = ?) AS is_supported,
+                       EXISTS(SELECT 1 FROM civic_issue_follows cif WHERE cif.issue_id = ci.id AND cif.user_id = ?) AS is_following
+                FROM civic_issues ci
+                JOIN locations l ON l.id = ci.location_id
+                JOIN users u ON u.id = ci.reporter_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE {' AND '.join(where)}
+                ORDER BY ci.support_count DESC, ci.created_at DESC
+                LIMIT 50
+                """,
+                params,
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_supported"] = bool(d["is_supported"])
+                d["is_following"] = bool(d["is_following"])
+                out.append(d)
+            return JSONResponse({"issues": out})
+
+    # POST create civic issue (supports multipart media)
+    ct = (request.headers.get("content-type") or "").lower()
+    media_url = ""
+    media_type = ""
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        title = str(form.get("title", "")).strip()
+        description = str(form.get("description", "")).strip()
+        issue_type = str(form.get("issue_type", "infrastructure")).strip()
+        location_id = str(form.get("location_id", "")).strip()
+        location_label = str(form.get("location_label", "")).strip()[:120]
+        media_file = form.get("media")
+        if media_file and hasattr(media_file, "filename") and media_file.filename:
+            saved = await save_uploaded_media(media_file)
+            media_url = saved["url"]
+            media_type = saved["media_type"]
+    else:
+        body = await request.json()
+        title = str(body.get("title", "")).strip()
+        description = str(body.get("description", "")).strip()
+        issue_type = str(body.get("issue_type", "infrastructure")).strip()
+        location_id = str(body.get("location_id", "")).strip()
+        location_label = str(body.get("location_label", "")).strip()[:120]
+
+    allowed_types = {"damaged_roads", "water_supply", "electricity", "garbage", "drainage", "streetlights", "infrastructure", "other"}
+    if issue_type not in allowed_types:
+        raise HTTPException(status_code=400, detail="Invalid civic issue category.")
+    if not title or len(title) > 200:
+        raise HTTPException(status_code=400, detail="Issue title (1-200 chars) is required.")
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        loc = conn.execute("SELECT name FROM locations WHERE id = ?", (location_id,)).fetchone()
+        if not loc:
+            raise HTTPException(status_code=400, detail="Valid location is required.")
+        iid = new_id()
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO civic_issues (id, reporter_id, title, description, issue_type, location_id, location_label, media_url, media_type, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'reported', ?, ?)
+            """,
+            (iid, user["id"], title, description[:3000], issue_type, location_id, location_label or loc["name"], media_url, media_type, now, now),
+        )
+        conn.execute("INSERT OR IGNORE INTO civic_issue_follows (issue_id, user_id) VALUES (?, ?)", (iid, user["id"]))
+        return JSONResponse({"issue_id": iid}, status_code=201)
+
+
+async def get_civic_issue(request: Request):
+    iid = request.path_params["issue_id"]
+    with db_session() as conn:
+        viewer = get_current_user(conn, request)
+        viewer_id = viewer["id"] if viewer else ""
+        row = conn.execute(
+            """
+            SELECT ci.*, l.name AS location_name, l.district AS location_district,
+                   u.username AS reporter_username, p.display_name AS reporter_display_name,
+                   EXISTS(SELECT 1 FROM civic_issue_support cis WHERE cis.issue_id = ci.id AND cis.user_id = ?) AS is_supported,
+                   EXISTS(SELECT 1 FROM civic_issue_follows cif WHERE cif.issue_id = ci.id AND cif.user_id = ?) AS is_following
+            FROM civic_issues ci
+            JOIN locations l ON l.id = ci.location_id
+            JOIN users u ON u.id = ci.reporter_id
+            JOIN profiles p ON p.user_id = u.id
+            WHERE ci.id = ? AND ci.is_removed = 0
+            """,
+            (viewer_id, viewer_id, iid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Civic issue not found.")
+        updates = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT ciu.*, u.username AS author_username, p.display_name AS author_display_name
+                FROM civic_issue_updates ciu
+                JOIN users u ON u.id = ciu.author_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE ciu.issue_id = ?
+                ORDER BY ciu.created_at ASC
+                """,
+                (iid,),
+            ).fetchall()
+        )
+        issue = dict(row)
+        issue["is_supported"] = bool(issue["is_supported"])
+        issue["is_following"] = bool(issue["is_following"])
+        return JSONResponse({"issue": issue, "updates": updates})
+
+
+async def toggle_civic_support(request: Request):
+    iid = request.path_params["issue_id"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        issue = conn.execute("SELECT status FROM civic_issues WHERE id = ? AND is_removed = 0", (iid,)).fetchone()
+        if not issue:
+            raise HTTPException(status_code=404, detail="Issue not found.")
+        if request.method == "POST":
+            conn.execute("INSERT OR IGNORE INTO civic_issue_support (issue_id, user_id) VALUES (?, ?)", (iid, user["id"]))
+            supported = True
+        else:
+            conn.execute("DELETE FROM civic_issue_support WHERE issue_id = ? AND user_id = ?", (iid, user["id"]))
+            supported = False
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM civic_issue_support WHERE issue_id = ?", (iid,)).fetchone()["c"]
+        # Automatically advance 'reported' -> 'community_supported' (never to official response/verified!)
+        new_status = issue["status"]
+        if cnt >= 1 and issue["status"] == "reported":
+            new_status = "community_supported"
+        conn.execute("UPDATE civic_issues SET support_count = ?, status = ?, updated_at = ? WHERE id = ?", (cnt, new_status, utc_now_iso(), iid))
+        return JSONResponse({"supported": supported, "support_count": cnt, "status": new_status})
+
+
+async def toggle_civic_follow(request: Request):
+    iid = request.path_params["issue_id"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        if request.method == "POST":
+            conn.execute("INSERT OR IGNORE INTO civic_issue_follows (issue_id, user_id) VALUES (?, ?)", (iid, user["id"]))
+            return JSONResponse({"following": True})
+        conn.execute("DELETE FROM civic_issue_follows WHERE issue_id = ? AND user_id = ?", (iid, user["id"]))
+        return JSONResponse({"following": False})
+
+
+async def add_civic_update(request: Request):
+    iid = request.path_params["issue_id"]
+    body = await request.json()
+    text = str(body.get("body", "")).strip()
+    kind = str(body.get("update_kind", "community_update")).strip()
+    ev_url = str(body.get("evidence_url", "")).strip()
+    if kind not in {"community_update", "evidence"}:
+        kind = "community_update"
+    if not text or len(text) > 1500:
+        raise HTTPException(status_code=400, detail="Update description (1-1500 chars) is required.")
+    with db_session() as conn:
+        user = require_user(conn, request)
+        issue = conn.execute("SELECT title FROM civic_issues WHERE id = ? AND is_removed = 0", (iid,)).fetchone()
+        if not issue:
+            raise HTTPException(status_code=404, detail="Issue not found.")
+        uid = new_id()
+        conn.execute(
+            "INSERT INTO civic_issue_updates (id, issue_id, author_id, update_kind, body, evidence_url) VALUES (?, ?, ?, ?, ?, ?)",
+            (uid, iid, user["id"], kind, text, ev_url),
+        )
+        followers = conn.execute("SELECT user_id FROM civic_issue_follows WHERE issue_id = ? AND user_id <> ?", (iid, user["id"])).fetchall()
+        for f in followers:
+            create_notification(
+                conn, f["user_id"], "civic_update", f"Civic Watch Update: {issue['title'][:60]}", text[:120], actor_id=user["id"], link_url=f"#civic/{iid}"
+            )
+        return JSONResponse({"id": uid}, status_code=201)
+
+
+async def civic_official_response(request: Request):
+    iid = request.path_params["issue_id"]
+    body = await request.json()
+    status = str(body.get("status", "response_received")).strip()
+    official_response = str(body.get("official_response", "")).strip()
+    official_responder = str(body.get("official_responder", "")).strip()
+    if status not in {"reported", "community_supported", "under_review", "response_received", "in_progress", "resolved"}:
+        raise HTTPException(status_code=400, detail="Invalid civic issue status.")
+    with db_session() as conn:
+        actor = require_role(conn, request, {"moderator", "admin"})
+        issue = conn.execute("SELECT * FROM civic_issues WHERE id = ?", (iid,)).fetchone()
+        if not issue:
+            raise HTTPException(status_code=404, detail="Civic issue not found.")
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE civic_issues
+            SET status = ?, official_response = ?, official_responder = ?,
+                official_responded_at = CASE WHEN ? <> '' THEN ? ELSE official_responded_at END,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (status, official_response, official_responder, official_response, now, now, iid),
+        )
+        conn.execute(
+            "INSERT INTO civic_issue_updates (id, issue_id, author_id, update_kind, body) VALUES (?, ?, ?, ?, ?)",
+            (
+                new_id(), iid, actor["id"],
+                "official_response" if official_response else "status_change",
+                official_response or f"Status updated to {status.replace('_', ' ').title()}",
+            ),
+        )
+        followers = conn.execute("SELECT user_id FROM civic_issue_follows WHERE issue_id = ?", (iid,)).fetchall()
+        for f in followers:
+            create_notification(
+                conn, f["user_id"], "civic_update", f"Civic Issue Status: {status.replace('_', ' ').title()}", issue["title"][:110], actor_id=actor["id"], link_url=f"#civic/{iid}"
+            )
+        return JSONResponse({"issue_id": iid, "status": status})
+
+
+# ---------------- COMMUNITY POLLS ---------------- #
+
+def _fetch_polls(conn: Any, viewer_id: str, location_id: str = "", group_id: str = "") -> list[dict[str, Any]]:
+    where = ["p.is_removed = 0"]
+    params: list[Any] = []
+    if location_id:
+        where.append("p.location_id = ?")
+        params.append(location_id)
+    if group_id:
+        where.append("p.group_id = ?")
+        params.append(group_id)
+    rows = conn.execute(
+        f"""
+        SELECT p.*, u.username AS creator_username, pr.display_name AS creator_display_name,
+               l.name AS location_name
+        FROM polls p
+        JOIN users u ON u.id = p.creator_id
+        JOIN profiles pr ON pr.user_id = u.id
+        LEFT JOIN locations l ON l.id = p.location_id
+        WHERE {' AND '.join(where)}
+        ORDER BY p.created_at DESC
+        LIMIT 40
+        """,
+        params,
+    ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        opts = rows_to_dicts(
+            conn.execute("SELECT * FROM poll_options WHERE poll_id = ? ORDER BY sort_order ASC", (d["id"],)).fetchall()
+        )
+        my_vote = (
+            conn.execute("SELECT option_id FROM poll_votes WHERE poll_id = ? AND user_id = ?", (d["id"], viewer_id)).fetchone()
+            if viewer_id
+            else None
+        )
+        d["options"] = opts
+        d["my_vote_option_id"] = my_vote["option_id"] if my_vote else None
+        out.append(d)
+    return out
+
+
+async def list_or_create_polls(request: Request):
+    if request.method == "GET":
+        loc_id = request.query_params.get("location_id", "").strip()
+        group_id = request.query_params.get("group_id", "").strip()
+        with db_session() as conn:
+            viewer = get_current_user(conn, request)
+            return JSONResponse({"polls": _fetch_polls(conn, viewer["id"] if viewer else "", loc_id, group_id)})
+
+    body = await request.json()
+    question = str(body.get("question", "")).strip()
+    description = str(body.get("description", "")).strip()[:500]
+    options = [str(o).strip() for o in (body.get("options") or []) if str(o).strip()]
+    duration_days = min(max(int(body.get("duration_days", 7)), 1), 30)
+    location_id = body.get("location_id") or None
+    group_id = body.get("group_id") or None
+
+    if not question or len(question) > 220:
+        raise HTTPException(status_code=400, detail="Poll question (1-220 chars) is required.")
+    if len(options) < 2 or len(options) > 6:
+        raise HTTPException(status_code=400, detail="Please provide 2 to 6 answer options.")
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        pid = new_id()
+        conn.execute(
+            f"""
+            INSERT INTO polls (id, creator_id, question, description, location_id, group_id, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+{duration_days} days'))
+            """,
+            (pid, user["id"], question, description, location_id, group_id),
+        )
+        for idx, opt in enumerate(options):
+            conn.execute(
+                "INSERT INTO poll_options (id, poll_id, label, votes_count, sort_order) VALUES (?, ?, ?, 0, ?)",
+                (new_id(), pid, opt[:120], idx),
+            )
+        return JSONResponse({"poll_id": pid}, status_code=201)
+
+
+async def vote_poll(request: Request):
+    pid = request.path_params["poll_id"]
+    body = await request.json()
+    option_id = str(body.get("option_id", "")).strip()
+    with db_session() as conn:
+        user = require_user(conn, request)
+        poll = conn.execute("SELECT * FROM polls WHERE id = ? AND is_removed = 0", (pid,)).fetchone()
+        if not poll:
+            raise HTTPException(status_code=404, detail="Poll not found.")
+        if poll["expires_at"] <= utc_now_iso():
+            raise HTTPException(status_code=400, detail="This poll has closed.")
+        opt = conn.execute("SELECT id FROM poll_options WHERE id = ? AND poll_id = ?", (option_id, pid)).fetchone()
+        if not opt:
+            raise HTTPException(status_code=400, detail="Invalid poll option.")
+
+        existing = conn.execute("SELECT 1 FROM poll_votes WHERE poll_id = ? AND user_id = ?", (pid, user["id"])).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="You have already voted in this poll.")
+
+        conn.execute("INSERT INTO poll_votes (poll_id, user_id, option_id) VALUES (?, ?, ?)", (pid, user["id"], option_id))
+        conn.execute(
+            "UPDATE poll_options SET votes_count = (SELECT COUNT(*) FROM poll_votes WHERE option_id = poll_options.id) WHERE poll_id = ?",
+            (pid,),
+        )
+        total = conn.execute("SELECT COUNT(*) AS c FROM poll_votes WHERE poll_id = ?", (pid,)).fetchone()["c"]
+        conn.execute("UPDATE polls SET total_votes = ? WHERE id = ?", (total, pid))
+        return JSONResponse({"voted": True, "poll": _fetch_polls(conn, user["id"])[0] if False else {"id": pid, "total_votes": total}})
+
+
+# ---------------- LOCAL EVENTS CALENDAR ---------------- #
+
+async def list_or_create_events(request: Request):
+    if request.method == "GET":
+        qp = request.query_params
+        loc_id = qp.get("location_id", "").strip()
+        cat_id = qp.get("category_id", "").strip()
+        q = qp.get("q", "").strip()
+        with db_session() as conn:
+            viewer = get_current_user(conn, request)
+            viewer_id = viewer["id"] if viewer else ""
+            where = ["e.moderation_status = 'approved'"]
+            params: list[Any] = [viewer_id]
+            if loc_id:
+                where.append("(e.location_id = ? OR l.parent_id = ?)")
+                params.extend([loc_id, loc_id])
+            if cat_id:
+                where.append("e.category_id = ?")
+                params.append(cat_id)
+            if q:
+                like_q = f"%{q}%"
+                where.append("(e.title LIKE ? OR e.description LIKE ? OR e.location_label LIKE ? OR l.name LIKE ?)")
+                params.extend([like_q, like_q, like_q, like_q])
+            rows = conn.execute(
+                f"""
+                SELECT e.*, l.name AS location_name, c.name AS category_name, c.color AS category_color,
+                       u.username AS organizer_username, p.display_name AS organizer_display_name,
+                       EXISTS(SELECT 1 FROM event_participants ep WHERE ep.event_id = e.id AND ep.user_id = ?) AS is_interested
+                FROM events e
+                JOIN locations l ON l.id = e.location_id
+                JOIN categories c ON c.id = e.category_id
+                JOIN users u ON u.id = e.organizer_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE {' AND '.join(where)}
+                ORDER BY e.starts_at ASC
+                LIMIT 50
+                """,
+                params,
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["is_interested"] = bool(d["is_interested"])
+                out.append(d)
+            return JSONResponse({"events": out})
+
+    ct = (request.headers.get("content-type") or "").lower()
+    media_url = ""
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        title = str(form.get("title", "")).strip()
+        description = str(form.get("description", "")).strip()
+        category_id = str(form.get("category_id", "cat-events")).strip()
+        location_id = str(form.get("location_id", "")).strip()
+        location_label = str(form.get("location_label", "")).strip()[:120]
+        starts_at = str(form.get("starts_at", "")).strip()
+        media_file = form.get("media")
+        if media_file and hasattr(media_file, "filename") and media_file.filename:
+            saved = await save_uploaded_media(media_file)
+            media_url = saved["url"]
+    else:
+        body = await request.json()
+        title = str(body.get("title", "")).strip()
+        description = str(body.get("description", "")).strip()
+        category_id = str(body.get("category_id", "cat-events")).strip()
+        location_id = str(body.get("location_id", "")).strip()
+        location_label = str(body.get("location_label", "")).strip()[:120]
+        starts_at = str(body.get("starts_at", "")).strip()
+
+    if not title or not starts_at:
+        raise HTTPException(status_code=400, detail="Event title and start date/time are required.")
+
+    with db_session() as conn:
+        user = require_user(conn, request)
+        loc = conn.execute("SELECT name FROM locations WHERE id = ?", (location_id,)).fetchone()
+        if not loc:
+            raise HTTPException(status_code=400, detail="Valid location is required.")
+        eid = new_id()
+        conn.execute(
+            """
+            INSERT INTO events (id, organizer_id, title, description, category_id, location_id, location_label, starts_at, media_url, moderation_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved')
+            """,
+            (eid, user["id"], title[:200], description[:2500], category_id, location_id, location_label or loc["name"], starts_at, media_url),
+        )
+        return JSONResponse({"event_id": eid}, status_code=201)
+
+
+async def toggle_event_interested(request: Request):
+    eid = request.path_params["event_id"]
+    with db_session() as conn:
+        user = require_user(conn, request)
+        if not conn.execute("SELECT 1 FROM events WHERE id = ? AND moderation_status = 'approved'", (eid,)).fetchone():
+            raise HTTPException(status_code=404, detail="Event not found.")
+        if request.method == "POST":
+            conn.execute("INSERT OR IGNORE INTO event_participants (event_id, user_id, status) VALUES (?, ?, 'interested')", (eid, user["id"]))
+            interested = True
+        else:
+            conn.execute("DELETE FROM event_participants WHERE event_id = ? AND user_id = ?", (eid, user["id"]))
+            interested = False
+        cnt = conn.execute("SELECT COUNT(*) AS c FROM event_participants WHERE event_id = ?", (eid,)).fetchone()["c"]
+        conn.execute("UPDATE events SET interested_count = ? WHERE id = ?", (cnt, eid))
+        return JSONResponse({"interested": interested, "interested_count": cnt})
+
+
+# ---------------- UNIFIED ADVANCED SEARCH ---------------- #
+
+async def unified_search(request: Request):
+    qp = request.query_params
+    q = qp.get("q", "").strip()
+    loc_id = qp.get("location_id", "").strip()
+    cat_id = qp.get("category_id", "").strip()
+    with db_session() as conn:
+        like_q = f"%{q}%" if q else "%"
+        stories = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT ls.*, l.name AS location_name, c.name AS category_name
+                FROM live_stories ls
+                JOIN locations l ON l.id = ls.location_id
+                JOIN categories c ON c.id = ls.category_id
+                WHERE ls.is_removed = 0 AND (ls.title LIKE ? OR ls.summary LIKE ? OR l.name LIKE ?)
+                ORDER BY ls.updated_at DESC LIMIT 10
+                """,
+                (like_q, like_q, like_q),
+            ).fetchall()
+        )
+        civic = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT ci.*, l.name AS location_name
+                FROM civic_issues ci
+                JOIN locations l ON l.id = ci.location_id
+                WHERE ci.is_removed = 0 AND (ci.title LIKE ? OR ci.description LIKE ? OR l.name LIKE ?)
+                ORDER BY ci.support_count DESC LIMIT 10
+                """,
+                (like_q, like_q, like_q),
+            ).fetchall()
+        )
+        groups = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT g.*, l.name AS location_name
+                FROM community_groups g
+                LEFT JOIN locations l ON l.id = g.location_id
+                WHERE g.is_removed = 0 AND (g.name LIKE ? OR g.description LIKE ?)
+                ORDER BY g.members_count DESC LIMIT 10
+                """,
+                (like_q, like_q),
+            ).fetchall()
+        )
+        events = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT e.*, l.name AS location_name, c.name AS category_name
+                FROM events e
+                JOIN locations l ON l.id = e.location_id
+                JOIN categories c ON c.id = e.category_id
+                WHERE e.moderation_status = 'approved' AND (e.title LIKE ? OR e.description LIKE ? OR l.name LIKE ?)
+                ORDER BY e.starts_at ASC LIMIT 10
+                """,
+                (like_q, like_q, like_q),
+            ).fetchall()
+        )
+        return JSONResponse({"stories": stories, "civic_issues": civic, "groups": groups, "events": events})
+
+
+# ---------------- AI & TRANSLATION ---------------- #
+
+async def ai_suggest_category_route(request: Request):
+    body = await request.json()
+    caption = str(body.get("caption", ""))
+    description = str(body.get("description", ""))
+    with db_session() as conn:
+        cats = rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall())
+    return JSONResponse(suggest_category(caption, description, cats))
+
+
+async def ai_check_duplicate_route(request: Request):
+    body = await request.json()
+    caption = str(body.get("caption", ""))
+    description = str(body.get("description", ""))
+    location_id = str(body.get("location_id", ""))
+    category_id = str(body.get("category_id", ""))
+    with db_session() as conn:
+        return JSONResponse(detect_duplicate_reports(conn, caption, description, location_id, category_id))
+
+
+async def translate_route(request: Request):
+    body = await request.json()
+    source_type = str(body.get("source_type", "post"))
+    source_id = str(body.get("source_id", "")).strip()
+    target_lang = str(body.get("target_language", "en")).strip().lower()
+    if source_type not in {"post", "story", "civic_issue", "event"} or not source_id:
+        raise HTTPException(status_code=400, detail="Valid source_type and source_id required.")
+    with db_session() as conn:
+        if source_type == "post":
+            row = conn.execute("SELECT caption AS title, description AS body FROM posts WHERE id = ?", (source_id,)).fetchone()
+        elif source_type == "story":
+            row = conn.execute("SELECT title, summary AS body FROM live_stories WHERE id = ?", (source_id,)).fetchone()
+        elif source_type == "civic_issue":
+            row = conn.execute("SELECT title, description AS body FROM civic_issues WHERE id = ?", (source_id,)).fetchone()
+        else:
+            row = conn.execute("SELECT title, description AS body FROM events WHERE id = ?", (source_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Source item not found.")
+        res = await translate_content(conn, source_type, source_id, row["title"], row["body"], target_lang)
+        return JSONResponse(res)
+
+
+# ---------------- MODERATION APPEALS ---------------- #
+
+async def appeals_route(request: Request):
+    with db_session() as conn:
+        user = require_user(conn, request)
+        if request.method == "GET":
+            rows = rows_to_dicts(
+                conn.execute("SELECT * FROM moderation_appeals WHERE user_id = ? ORDER BY created_at DESC", (user["id"],)).fetchall()
+            )
+            return JSONResponse({"appeals": rows})
+        body = await request.json()
+        target_type = str(body.get("target_type", "post")).strip()
+        target_id = str(body.get("target_id", "")).strip()
+        reason = str(body.get("reason", "")).strip()
+        if not target_id or not reason:
+            raise HTTPException(status_code=400, detail="Target ID and appeal reason are required.")
+        aid = new_id()
+        conn.execute(
+            "INSERT INTO moderation_appeals (id, user_id, target_type, target_id, reason) VALUES (?, ?, ?, ?, ?)",
+            (aid, user["id"], target_type, target_id, reason[:1500]),
+        )
+        return JSONResponse({"appeal_id": aid, "status": "pending"}, status_code=201)
+
+
+ecosystem_routes = [
+    Route("/api/stories", list_or_create_stories, methods=["GET", "POST"]),
+    Route("/api/stories/{story_id}", get_story_detail, methods=["GET"]),
+    Route("/api/stories/{story_id}/updates", add_story_update, methods=["POST"]),
+    Route("/api/stories/{story_id}/follow", toggle_story_follow, methods=["POST", "DELETE"]),
+    Route("/api/stories/{story_id}/save", toggle_story_save, methods=["POST", "DELETE"]),
+    Route("/api/stories/{story_id}/ai-summary", story_ai_summary, methods=["POST"]),
+    Route("/api/stories/{story_id}/ai-ask", story_ai_ask, methods=["POST"]),
+    Route("/api/pulse", prism_pulse, methods=["GET"]),
+    Route("/api/groups", list_or_create_groups, methods=["GET", "POST"]),
+    Route("/api/groups/{group_id}", group_detail, methods=["GET"]),
+    Route("/api/groups/{group_id}/{action:join|leave}", join_or_leave_group, methods=["POST"]),
+    Route("/api/groups/{group_id}/posts", create_group_post, methods=["POST"]),
+    Route("/api/group-posts/{gp_id}/replies", add_group_reply, methods=["POST"]),
+    Route("/api/group-posts/{gp_id}", delete_group_post, methods=["DELETE"]),
+    Route("/api/groups/{group_id}/members/{user_id}/manage", manage_group_member, methods=["POST"]),
+    Route("/api/civic-issues", list_or_create_civic_issues, methods=["GET", "POST"]),
+    Route("/api/civic-issues/{issue_id}", get_civic_issue, methods=["GET"]),
+    Route("/api/civic-issues/{issue_id}/support", toggle_civic_support, methods=["POST", "DELETE"]),
+    Route("/api/civic-issues/{issue_id}/follow", toggle_civic_follow, methods=["POST", "DELETE"]),
+    Route("/api/civic-issues/{issue_id}/updates", add_civic_update, methods=["POST"]),
+    Route("/api/civic-issues/{issue_id}/official-response", civic_official_response, methods=["POST"]),
+    Route("/api/polls", list_or_create_polls, methods=["GET", "POST"]),
+    Route("/api/polls/{poll_id}/vote", vote_poll, methods=["POST"]),
+    Route("/api/events", list_or_create_events, methods=["GET", "POST"]),
+    Route("/api/events/{event_id}/interested", toggle_event_interested, methods=["POST", "DELETE"]),
+    Route("/api/search/all", unified_search, methods=["GET"]),
+    Route("/api/ai/suggest-category", ai_suggest_category_route, methods=["POST"]),
+    Route("/api/ai/check-duplicate", ai_check_duplicate_route, methods=["POST"]),
+    Route("/api/translate", translate_route, methods=["POST"]),
+    Route("/api/appeals", appeals_route, methods=["GET", "POST"]),
+]

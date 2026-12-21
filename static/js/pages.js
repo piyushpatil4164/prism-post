@@ -1,0 +1,1530 @@
+import { apiFetch, esc, timeAgo, uploadWithProgress } from "./api.js";
+import {
+  avatarHtml,
+  closeModal,
+  ICONS,
+  openAuthModal,
+  openCommentsModal,
+  openCreatePostModal,
+  openCreateStoryFromPostModal,
+  openEditPostModal,
+  openEvidenceModal,
+  openLightbox,
+  openModal,
+  openReportModal,
+  openShareCardModal,
+  renderPostCard,
+  showToast,
+} from "./components.js";
+
+export function bindPostInteractions(container, state, reloadFn) {
+  container.querySelectorAll("[data-lightbox]").forEach((img) => {
+    img.onclick = () => openLightbox(img.dataset.lightbox);
+  });
+
+  container.querySelectorAll("[data-reveal-sensitive]").forEach((btn) => {
+    btn.onclick = () => {
+      const gate = btn.closest("[data-sensitive-gate]");
+      if (gate) gate.remove();
+    };
+  });
+
+  container.querySelectorAll("[data-hashtag]").forEach((el) => {
+    el.onclick = () => {
+      state.searchFilters.hashtag = el.dataset.hashtag;
+      window.location.hash = `#search`;
+    };
+  });
+
+  container.querySelectorAll("[data-loc-filter]").forEach((el) => {
+    el.onclick = () => {
+      state.selectedLocationId = el.dataset.locFilter;
+      window.location.hash = `#nearby`;
+    };
+  });
+
+  container.querySelectorAll("[data-cat-filter]").forEach((el) => {
+    el.onclick = () => {
+      state.searchFilters.category_id = el.dataset.catFilter;
+      window.location.hash = `#search`;
+    };
+  });
+
+  container.querySelectorAll("[data-like-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state.user) return openAuthModal(state, reloadFn);
+      const pid = btn.dataset.likePost;
+      const isLiked = btn.classList.contains("liked");
+      try {
+        const res = await apiFetch(`/api/posts/${pid}/like`, { method: isLiked ? "DELETE" : "POST" });
+        btn.classList.toggle("liked", res.liked);
+        btn.innerHTML = `<span>${res.liked ? "&#9829;" : "&#9825;"}</span><span>${res.likes_count}</span>`;
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-save-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state.user) return openAuthModal(state, reloadFn);
+      const pid = btn.dataset.savePost;
+      const isSaved = btn.classList.contains("saved");
+      try {
+        const res = await apiFetch(`/api/posts/${pid}/save`, { method: isSaved ? "DELETE" : "POST" });
+        btn.classList.toggle("saved", res.saved);
+        btn.textContent = res.saved ? "Saved" : "Save";
+        showToast(res.saved ? "Saved to your private bookmarks." : "Removed from saved posts.");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-share-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      const pid = btn.dataset.sharePost;
+      try {
+        const res = await apiFetch(`/api/posts/${pid}/share`, { method: "POST" });
+        btn.innerHTML = `<span>&#8599;</span><span>Share (${res.shares_count})</span>`;
+        if (navigator.share) {
+          try {
+            await navigator.share({ title: "Prism Post Report", url: res.share_url });
+            return;
+          } catch {}
+        }
+        if (navigator.clipboard) {
+          await navigator.clipboard.writeText(res.share_url);
+          showToast("Post link copied to clipboard!", "success");
+        } else {
+          showToast(`Share URL: ${res.share_url}`);
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-open-comments]").forEach((btn) => {
+    btn.onclick = () => openCommentsModal(btn.dataset.openComments, state, reloadFn);
+  });
+
+  container.querySelectorAll("[data-evidence-post]").forEach((btn) => {
+    btn.onclick = () => openEvidenceModal(btn.dataset.evidencePost, state);
+  });
+
+  container.querySelectorAll("[data-report-post]").forEach((btn) => {
+    btn.onclick = () => openReportModal("post", btn.dataset.reportPost, state, reloadFn);
+  });
+
+  container.querySelectorAll("[data-follow-author]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state.user) return openAuthModal(state, reloadFn);
+      const uid = btn.dataset.followAuthor;
+      const isFollowing = btn.textContent.trim() === "Following";
+      try {
+        await apiFetch(`/api/users/${uid}/follow`, { method: isFollowing ? "DELETE" : "POST" });
+        reloadFn();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-delete-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm("Delete this post permanently?")) return;
+      try {
+        await apiFetch(`/api/posts/${btn.dataset.deletePost}`, { method: "DELETE" });
+        showToast("Post deleted.", "success");
+        reloadFn();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-edit-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await apiFetch(`/api/posts/${btn.dataset.editPost}`);
+        openEditPostModal(res.post, state, reloadFn);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-translate-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      const card = btn.closest(".post-card");
+      const capEl = card.querySelector("[data-post-caption]");
+      const descEl = card.querySelector("[data-post-desc]");
+      if (btn.dataset.translated === "1") {
+        capEl.textContent = btn.dataset.origCap;
+        if (descEl) descEl.textContent = btn.dataset.origDesc;
+        btn.dataset.translated = "0";
+        btn.textContent = `Translate (${(state.language || "en").toUpperCase()})`;
+        return;
+      }
+      const targetLang = state.language || "hi";
+      try {
+        const res = await apiFetch("/api/translate", {
+          method: "POST",
+          body: { source_type: "post", source_id: btn.dataset.translatePost, target_language: targetLang },
+        });
+        capEl.textContent = res.translated_title;
+        if (descEl && res.translated_body) descEl.textContent = res.translated_body;
+        btn.dataset.translated = "1";
+        btn.textContent = "Show Original";
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-share-card]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await apiFetch(`/api/posts/${btn.dataset.shareCard}`);
+        openShareCardModal(res.post);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+
+  container.querySelectorAll("[data-start-story]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        const res = await apiFetch(`/api/posts/${btn.dataset.startStory}`);
+        openCreateStoryFromPostModal(res.post, (sid) => {
+          window.location.hash = `#stories/${sid}`;
+        });
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+}
+
+export async function renderHomePage(container, state, refreshShell) {
+  const feeds = [
+    { id: "for_you", label: "For You" },
+    { id: "following", label: "Following" },
+    { id: "my_locations", label: "My Locations" },
+    { id: "nearby", label: "Nearby" },
+    { id: "latest", label: "Latest" },
+    { id: "trending", label: "Trending" },
+  ];
+  const activeFeed = state.homeFeed || "for_you";
+  const activeLoc = state.locations.find((l) => l.id === state.selectedLocationId);
+
+  container.innerHTML = `
+    <div class="hero-banner">
+      <div>
+        <h1>The World Through Your Lens.</h1>
+        <p>Community-driven real-world updates &middot; Priority coverage across <strong>Mumbai &amp; Palghar District</strong></p>
+      </div>
+      <button class="btn" style="background:#fff;color:#0f172a;font-weight:700;" id="home-create-cta">+ Share an Update</button>
+    </div>
+
+    <div class="tab-bar" id="home-feed-tabs">
+      ${feeds.map((f) => `<button class="tab-btn ${activeFeed === f.id ? "active" : ""}" data-feed="${f.id}">${f.label}</button>`).join("")}
+    </div>
+
+    <div class="flex-between mb-3 flex-wrap">
+      <div class="chip-cloud">
+        <span class="chip ${!state.homeCategoryId ? "active" : ""}" data-home-cat="">All Topics</span>
+        ${state.categories.slice(0, 6).map((c) => `
+          <span class="chip ${state.homeCategoryId === c.id ? "active" : ""}" data-home-cat="${esc(c.id)}">${esc(c.name)}</span>
+        `).join("")}
+      </div>
+      <span class="text-xs text-muted">Area: <strong>${esc(activeLoc ? activeLoc.name : "Mumbai")}</strong></span>
+    </div>
+
+    <div id="home-feed-list"><div class="card text-sm text-muted">Loading community updates...</div></div>
+    <div id="home-load-more" class="mt-3 text-center"></div>
+  `;
+
+  container.querySelector("#home-create-cta").onclick = () => openCreatePostModal(state, () => renderHomePage(container, state, refreshShell));
+  container.querySelectorAll("[data-feed]").forEach((btn) => {
+    btn.onclick = () => {
+      state.homeFeed = btn.dataset.feed;
+      renderHomePage(container, state, refreshShell);
+    };
+  });
+  container.querySelectorAll("[data-home-cat]").forEach((chip) => {
+    chip.onclick = () => {
+      state.homeCategoryId = chip.dataset.homeCat;
+      renderHomePage(container, state, refreshShell);
+    };
+  });
+
+  let offset = 0;
+  const listEl = container.querySelector("#home-feed-list");
+  const moreEl = container.querySelector("#home-load-more");
+
+  async function loadPage(append = false) {
+    const params = new URLSearchParams({ feed: activeFeed, limit: "12", offset: String(offset) });
+    if (activeFeed === "nearby") params.set("location_id", state.selectedLocationId);
+    if (state.homeCategoryId) params.set("category_id", state.homeCategoryId);
+
+    try {
+      const data = await apiFetch(`/api/posts?${params.toString()}`);
+      if (!append) listEl.innerHTML = "";
+      if (!append && data.posts.length === 0) {
+        listEl.innerHTML = `
+          <div class="card text-center">
+            <strong>No updates match this view yet.</strong>
+            <p class="text-sm text-muted mt-1">Follow more reporters, locations, or publish the first report for this area.</p>
+          </div>
+        `;
+      } else {
+        listEl.insertAdjacentHTML("beforeend", data.posts.map((p) => renderPostCard(p, state)).join(""));
+        bindPostInteractions(listEl, state, () => renderHomePage(container, state, refreshShell));
+      }
+      if (data.has_more) {
+        moreEl.innerHTML = `<button class="btn btn-outline" id="load-more-btn">Load More Updates</button>`;
+        moreEl.querySelector("#load-more-btn").onclick = () => {
+          offset += 12;
+          loadPage(true);
+        };
+      } else {
+        moreEl.innerHTML = "";
+      }
+    } catch (err) {
+      listEl.innerHTML = `<div class="card text-danger">${esc(err.message)}</div>`;
+    }
+  }
+  await loadPage(false);
+}
+
+export async function renderExplorePage(container, state) {
+  container.innerHTML = `<div class="card text-sm text-muted">Loading Explore &amp; Trending...</div>`;
+  try {
+    const data = await apiFetch(`/api/explore?location_id=${encodeURIComponent(state.selectedLocationId)}`);
+
+    const spotlightSection = (title, posts) => `
+      <div class="card mb-3">
+        <h3 class="mt-0 mb-2" style="font-size:1rem;">${esc(title)}</h3>
+        ${posts.length ? posts.map((p) => `
+          <div class="rail-trend-item" data-open-post="${esc(p.id)}">
+            <div class="flex-between">
+              <strong class="text-sm">${esc(p.caption)}</strong>
+              <span class="badge badge-${esc(p.verification_status)}">${esc(p.verification_status.replace("_", " "))}</span>
+            </div>
+            <span class="text-xs text-muted">${esc(p.location.label)} &middot; ${p.likes_count} likes &middot; ${p.comments_count} comments</span>
+          </div>
+        `).join("") : `<p class="text-xs text-muted">No reports yet for this area.</p>`}
+      </div>
+    `;
+
+    container.innerHTML = `
+      <div class="card mb-3">
+        <h2 style="margin:0 0 0.25rem;font-size:1.2rem;">Explore &amp; Trending</h2>
+        <p class="text-sm text-muted" style="margin:0;">Real-time trending stories, videos, photos, hashtags, and local spotlights calculated strictly from genuine community activity.</p>
+      </div>
+
+      <div class="grid-2 mb-3">
+        <div class="card">
+          <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Trending Hashtags</h3>
+          <div class="chip-cloud">
+            ${data.trending_hashtags.length ? data.trending_hashtags.map((h) => `
+              <span class="chip" data-tag-jump="${esc(h.tag)}">#${esc(h.tag)} <small class="text-muted">(${h.posts_count})</small></span>
+            `).join("") : `<span class="text-xs text-muted">No hashtags yet.</span>`}
+          </div>
+        </div>
+        <div class="card">
+          <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Trending Locations</h3>
+          <div class="chip-cloud">
+            ${data.trending_locations.map((l) => `
+              <span class="chip" data-loc-jump="${esc(l.id)}">${esc(l.name)} <small class="text-muted">(${l.posts_count})</small></span>
+            `).join("")}
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2 mb-3">
+        ${spotlightSection("Trending in Mumbai", data.spotlights.mumbai)}
+        ${spotlightSection("Trending in Palghar District", data.spotlights.palghar)}
+        ${spotlightSection("Trending in Vasai-Virar", data.spotlights.vasai_virar)}
+        ${spotlightSection("Trending Near You", data.spotlights.nearby)}
+      </div>
+
+      <div class="tab-bar" id="explore-tabs">
+        <button class="tab-btn active" data-etab="trending">Trending Posts</button>
+        <button class="tab-btn" data-etab="photos">Popular Photos</button>
+        <button class="tab-btn" data-etab="videos">Popular Videos</button>
+        <button class="tab-btn" data-etab="recent">Recently Published</button>
+      </div>
+      <div id="explore-feed"></div>
+    `;
+
+    const feedEl = container.querySelector("#explore-feed");
+    const renderTab = (key) => {
+      const list = key === "photos" ? data.popular_photos : key === "videos" ? data.popular_videos : key === "recent" ? data.recent_posts : data.trending_posts;
+      feedEl.innerHTML = list.length ? list.map((p) => renderPostCard(p, state)).join("") : `<div class="card text-sm text-muted">No matching posts yet.</div>`;
+      bindPostInteractions(feedEl, state, () => renderExplorePage(container, state));
+    };
+    renderTab("trending");
+
+    container.querySelectorAll("[data-etab]").forEach((b) => {
+      b.onclick = () => {
+        container.querySelectorAll("[data-etab]").forEach((x) => x.classList.toggle("active", x === b));
+        renderTab(b.dataset.etab);
+      };
+    });
+    container.querySelectorAll("[data-tag-jump]").forEach((el) => {
+      el.onclick = () => {
+        state.searchFilters.hashtag = el.dataset.tagJump;
+        window.location.hash = "#search";
+      };
+    });
+    container.querySelectorAll("[data-loc-jump]").forEach((el) => {
+      el.onclick = () => {
+        state.selectedLocationId = el.dataset.locJump;
+        window.location.hash = "#nearby";
+      };
+    });
+    container.querySelectorAll("[data-open-post]").forEach((el) => {
+      el.onclick = () => openCommentsModal(el.dataset.openPost, state, () => renderExplorePage(container, state));
+    });
+  } catch (err) {
+    container.innerHTML = `<div class="card text-danger">${esc(err.message)}</div>`;
+  }
+}
+
+export async function renderNearbyPage(container, state, refreshShell) {
+  const activeLoc = state.locations.find((l) => l.id === state.selectedLocationId) || state.locations[0];
+  const primaryLocs = state.locations.filter((l) => l.is_primary_coverage);
+  const globalLocs = state.locations.filter((l) => !l.is_primary_coverage);
+
+  container.innerHTML = `
+    <div class="card mb-3">
+      <div class="flex-between flex-wrap">
+        <div>
+          <h2 style="margin:0;font-size:1.2rem;">Nearby: ${esc(activeLoc ? activeLoc.name : "Select Location")}</h2>
+          <p class="text-xs text-muted" style="margin:0.2rem 0 0;">
+            ${activeLoc?.district ? `${esc(activeLoc.district)} District, ` : ""}${esc(activeLoc?.state || "")} &middot; Event location is always independent of reporter home profiles.
+          </p>
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-outline btn-sm" id="nearby-gps-btn">Detect My Area</button>
+          ${activeLoc && state.user ? `
+            <button class="btn ${activeLoc.is_following ? "btn-outline" : "btn-teal"} btn-sm" id="nearby-follow-loc">
+              ${activeLoc.is_following ? "Following Area" : "Follow Area"}
+            </button>
+          ` : ""}
+        </div>
+      </div>
+
+      <div class="mt-3">
+        <input class="input" id="nearby-loc-search" placeholder="Search Mumbai, Vasai, Virar, Palghar, Boisar, Dahanu, Jawhar, Wada, global cities..." />
+      </div>
+
+      <div class="mt-3">
+        <div class="text-xs fw-600 text-muted mb-1">MUMBAI &amp; PALGHAR DISTRICT COVERAGE</div>
+        <div class="chip-cloud" id="nearby-primary-chips">
+          ${primaryLocs.map((l) => `<span class="chip ${l.id === state.selectedLocationId ? "active" : ""}" data-pick-loc="${esc(l.id)}">${esc(l.name)}</span>`).join("")}
+        </div>
+        <div class="text-xs fw-600 text-muted mt-3 mb-1">EXPANDING REGIONS &amp; GLOBAL</div>
+        <div class="chip-cloud" id="nearby-global-chips">
+          ${globalLocs.map((l) => `<span class="chip ${l.id === state.selectedLocationId ? "active" : ""}" data-pick-loc="${esc(l.id)}">${esc(l.name)}</span>`).join("")}
+        </div>
+      </div>
+    </div>
+
+    <div id="nearby-posts-list"><div class="card text-sm text-muted">Loading nearby updates...</div></div>
+  `;
+
+  container.querySelector("#nearby-loc-search").oninput = (ev) => {
+    const term = ev.target.value.trim().toLowerCase();
+    container.querySelectorAll("[data-pick-loc]").forEach((c) => {
+      c.classList.toggle("hidden", term && !c.textContent.toLowerCase().includes(term));
+    });
+  };
+
+  container.querySelectorAll("[data-pick-loc]").forEach((c) => {
+    c.onclick = async () => {
+      state.selectedLocationId = c.dataset.pickLoc;
+      localStorage.setItem("prism_location_id", state.selectedLocationId);
+      if (state.user) {
+        apiFetch("/api/preferences", { method: "PUT", body: { selected_location_id: state.selectedLocationId } }).catch(() => {});
+      }
+      refreshShell();
+      renderNearbyPage(container, state, refreshShell);
+    };
+  });
+
+  container.querySelector("#nearby-gps-btn").onclick = () => {
+    if (!navigator.geolocation) return showToast("Geolocation is unavailable.", "error");
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const res = await apiFetch(`/api/locations/nearest?lat=${pos.coords.latitude}&lng=${pos.coords.longitude}`);
+          if (res.nearest) {
+            state.selectedLocationId = res.nearest.id;
+            localStorage.setItem("prism_location_id", state.selectedLocationId);
+            showToast(`Switched to nearest supported area: ${res.nearest.name}`, "success");
+            refreshShell();
+            renderNearbyPage(container, state, refreshShell);
+          }
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      },
+      () => showToast("Location permission denied. Pick a location manually.", "error")
+    );
+  };
+
+  const followBtn = container.querySelector("#nearby-follow-loc");
+  if (followBtn && activeLoc) {
+    followBtn.onclick = async () => {
+      try {
+        const res = await apiFetch(`/api/locations/${activeLoc.id}/follow`, {
+          method: activeLoc.is_following ? "DELETE" : "POST",
+        });
+        activeLoc.is_following = res.following;
+        renderNearbyPage(container, state, refreshShell);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  }
+
+  const listEl = container.querySelector("#nearby-posts-list");
+  try {
+    const res = await apiFetch(`/api/posts?feed=nearby&location_id=${encodeURIComponent(state.selectedLocationId)}&limit=25`);
+    if (res.posts.length === 0) {
+      listEl.innerHTML = `<div class="card text-sm text-muted">No reports yet for ${esc(activeLoc?.name || "this location")}. Be the first citizen reporter to post an update!</div>`;
+    } else {
+      listEl.innerHTML = res.posts.map((p) => renderPostCard(p, state)).join("");
+      bindPostInteractions(listEl, state, () => renderNearbyPage(container, state, refreshShell));
+    }
+  } catch (err) {
+    listEl.innerHTML = `<div class="card text-danger">${esc(err.message)}</div>`;
+  }
+}
+
+export async function renderCategoriesPage(container, state) {
+  const res = await apiFetch("/api/categories");
+  state.categories = res.categories;
+
+  container.innerHTML = `
+    <div class="card mb-3">
+      <h2 style="margin:0 0 0.25rem;font-size:1.2rem;">News &amp; Community Categories</h2>
+      <p class="text-sm text-muted" style="margin:0;">Follow topics you care about. Categories marked as anonymous-eligible support confidential citizen reporting subject to moderation.</p>
+    </div>
+    <div class="grid-2">
+      ${state.categories.map((c) => `
+        <div class="card" style="border-left:4px solid ${esc(c.color)};">
+          <div class="flex-between">
+            <strong style="font-size:1.02rem;">${esc(c.name)}</strong>
+            ${state.user ? `
+              <button class="btn ${c.is_following ? "btn-outline" : "btn-teal"} btn-xs" data-follow-cat="${esc(c.id)}" data-following="${c.is_following ? "1" : "0"}">
+                ${c.is_following ? "Following" : "Follow"}
+              </button>
+            ` : ""}
+          </div>
+          <p class="text-sm text-secondary mt-1 mb-2">${esc(c.description)}</p>
+          <div class="flex-between">
+            <span class="text-xs text-muted">${c.posts_count} posts ${c.allow_anonymous ? "&middot; Anonymous eligible" : ""}</span>
+            <button class="btn btn-outline btn-xs" data-browse-cat="${esc(c.id)}">Browse Posts</button>
+          </div>
+        </div>
+      `).join("")}
+    </div>
+  `;
+
+  container.querySelectorAll("[data-follow-cat]").forEach((btn) => {
+    btn.onclick = async () => {
+      const cid = btn.dataset.followCat;
+      const isF = btn.dataset.following === "1";
+      try {
+        await apiFetch(`/api/categories/${cid}/follow`, { method: isF ? "DELETE" : "POST" });
+        renderCategoriesPage(container, state);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+  });
+  container.querySelectorAll("[data-browse-cat]").forEach((btn) => {
+    btn.onclick = () => {
+      state.searchFilters.category_id = btn.dataset.browseCat;
+      window.location.hash = "#search";
+    };
+  });
+}
+
+export async function renderSearchPage(container, state) {
+  const f = state.searchFilters;
+  container.innerHTML = `
+    <div class="card mb-3">
+      <h2 style="margin:0 0 0.75rem;font-size:1.15rem;">Search Prism Post</h2>
+      <form id="search-form">
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">Keywords, Captions, or Usernames</label>
+            <input class="input" id="sf-q" value="${esc(f.q || "")}" placeholder="Search news, accounts, places..." />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Hashtag</label>
+            <input class="input" id="sf-tag" value="${esc(f.hashtag || "")}" placeholder="e.g., Palghar or TrafficUpdate" />
+          </div>
+        </div>
+        <div class="grid-4">
+          <div class="form-group">
+            <label class="form-label">Sort By</label>
+            <select class="select" id="sf-sort">
+              <option value="latest" ${f.feed === "latest" ? "selected" : ""}>Latest</option>
+              <option value="trending" ${f.feed === "trending" ? "selected" : ""}>Most Popular</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Location</label>
+            <select class="select" id="sf-loc">
+              <option value="">All Locations</option>
+              ${state.locations.map((l) => `<option value="${esc(l.id)}" ${f.location_id === l.id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Category</label>
+            <select class="select" id="sf-cat">
+              <option value="">All Categories</option>
+              ${state.categories.map((c) => `<option value="${esc(c.id)}" ${f.category_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Verification Status</label>
+            <select class="select" id="sf-verif">
+              <option value="">Any Status</option>
+              <option value="verified" ${f.verification_status === "verified" ? "selected" : ""}>Verified</option>
+              <option value="community_submitted" ${f.verification_status === "community_submitted" ? "selected" : ""}>Community Submitted</option>
+              <option value="under_review" ${f.verification_status === "under_review" ? "selected" : ""}>Under Review</option>
+              <option value="disputed" ${f.verification_status === "disputed" ? "selected" : ""}>Disputed</option>
+              <option value="corrected" ${f.verification_status === "corrected" ? "selected" : ""}>Corrected</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="form-group">
+            <label class="form-label">From Date</label>
+            <input class="input" type="date" id="sf-date" value="${esc(f.date_from || "")}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">To Date</label>
+            <input class="input" type="date" id="sf-date-to" value="${esc(f.date_to || "")}" />
+          </div>
+        </div>
+        <div class="flex gap-2">
+          <button class="btn btn-primary" type="submit">Search Everything</button>
+          <button class="btn btn-outline" type="button" id="sf-reset">Clear Filters</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="search-users-box" class="mb-3"></div>
+    <div id="search-ecosystem-box" class="mb-3"></div>
+    <div id="search-posts-box"></div>
+  `;
+
+  async function runSearch() {
+    const q = container.querySelector("#sf-q").value.trim();
+    const tag = container.querySelector("#sf-tag").value.trim().replace(/^#/, "");
+    const sort = container.querySelector("#sf-sort").value;
+    const loc = container.querySelector("#sf-loc").value;
+    const cat = container.querySelector("#sf-cat").value;
+    const verif = container.querySelector("#sf-verif").value;
+    const df = container.querySelector("#sf-date").value;
+    const dt = container.querySelector("#sf-date-to").value;
+    state.searchFilters = { q, hashtag: tag, feed: sort, location_id: loc, category_id: cat, verification_status: verif, date_from: df, date_to: dt };
+
+    const params = new URLSearchParams({ feed: sort, limit: "25" });
+    if (q) params.set("q", q);
+    if (tag) params.set("hashtag", tag);
+    if (loc) params.set("location_id", loc);
+    if (cat) params.set("category_id", cat);
+    if (verif) params.set("verification_status", verif);
+    if (df) params.set("date_from", df);
+    if (dt) params.set("date_to", dt);
+
+    const [postsRes, usersRes, ecoRes] = await Promise.all([
+      apiFetch(`/api/posts?${params.toString()}`),
+      q ? apiFetch(`/api/users/search?q=${encodeURIComponent(q)}&limit=6`) : Promise.resolve({ users: [] }),
+      q ? apiFetch(`/api/search/all?q=${encodeURIComponent(q)}`) : Promise.resolve({ stories: [], civic_issues: [], groups: [], events: [] }),
+    ]);
+
+    const ecoBox = container.querySelector("#search-ecosystem-box");
+    const ecoCount = (ecoRes.stories?.length || 0) + (ecoRes.civic_issues?.length || 0) + (ecoRes.groups?.length || 0) + (ecoRes.events?.length || 0);
+    if (ecoCount > 0) {
+      ecoBox.innerHTML = `
+        <div class="card">
+          <h3 style="margin:0 0 0.6rem;font-size:0.95rem;">Matching Stories, Civic Issues, Groups &amp; Events</h3>
+          <div class="chip-cloud">
+            ${(ecoRes.stories || []).map((s) => `<a href="#stories/${esc(s.id)}" class="chip">Live Story: ${esc(s.title.slice(0, 42))}</a>`).join("")}
+            ${(ecoRes.civic_issues || []).map((c) => `<a href="#civic/${esc(c.id)}" class="chip">Civic Watch: ${esc(c.title.slice(0, 42))}</a>`).join("")}
+            ${(ecoRes.groups || []).map((g) => `<a href="#groups/${esc(g.id)}" class="chip">Group: ${esc(g.name)}</a>`).join("")}
+            ${(ecoRes.events || []).map((e) => `<a href="#events" class="chip">Event: ${esc(e.title.slice(0, 42))}</a>`).join("")}
+          </div>
+        </div>
+      `;
+    } else {
+      ecoBox.innerHTML = "";
+    }
+
+    const usersBox = container.querySelector("#search-users-box");
+    if (usersRes.users.length > 0) {
+      usersBox.innerHTML = `
+        <div class="card">
+          <h3 style="margin:0 0 0.6rem;font-size:0.95rem;">Matching Accounts</h3>
+          <div class="grid-2">
+            ${usersRes.users.map((u) => `
+              <div class="flex-between card" style="padding:0.65rem;">
+                <a href="#profile/${esc(u.username)}" class="flex-center">
+                  ${avatarHtml(u, "avatar-sm")}
+                  <div>
+                    <strong class="text-sm">${esc(u.display_name)}</strong>
+                    <div class="text-xs text-muted">@${esc(u.username)} &middot; ${u.followers_count} followers</div>
+                  </div>
+                </a>
+                <a href="#profile/${esc(u.username)}" class="btn btn-outline btn-xs">View</a>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    } else {
+      usersBox.innerHTML = "";
+    }
+
+    const postsBox = container.querySelector("#search-posts-box");
+    if (postsRes.posts.length === 0) {
+      postsBox.innerHTML = `<div class="card text-sm text-muted">No matching posts found.</div>`;
+    } else {
+      postsBox.innerHTML = postsRes.posts.map((p) => renderPostCard(p, state)).join("");
+      bindPostInteractions(postsBox, state, runSearch);
+    }
+  }
+
+  container.querySelector("#search-form").onsubmit = (e) => {
+    e.preventDefault();
+    runSearch();
+  };
+  container.querySelector("#sf-reset").onclick = () => {
+    state.searchFilters = { q: "", hashtag: "", feed: "latest", location_id: "", category_id: "", date_from: "" };
+    renderSearchPage(container, state);
+  };
+  await runSearch();
+}
+
+export async function renderNotificationsPage(container, state, refreshShell) {
+  if (!state.user) {
+    container.innerHTML = `<div class="card"><strong>Sign in to view notifications.</strong></div>`;
+    return;
+  }
+  const res = await apiFetch("/api/notifications");
+  container.innerHTML = `
+    <div class="card mb-3 flex-between">
+      <div>
+        <h2 style="margin:0;font-size:1.15rem;">Notifications</h2>
+        <span class="text-xs text-muted">${res.unread_count} unread updates</span>
+      </div>
+      <button class="btn btn-outline btn-sm" id="notif-read-all">Mark All Read</button>
+    </div>
+    <div class="card">
+      ${res.notifications.length ? res.notifications.map((n) => `
+        <div class="comment-item ${n.is_read ? "" : "fw-600"}" style="${n.is_read ? "opacity:0.78" : ""}">
+          <div class="flex-between">
+            <span class="badge">${esc(n.type.replace("_", " "))}</span>
+            <span class="text-xs text-muted">${timeAgo(n.created_at)}</span>
+          </div>
+          <div class="text-sm mt-1">${esc(n.title)}</div>
+          <div class="text-xs text-secondary">${esc(n.body)}</div>
+          ${n.post_id ? `<button class="btn btn-ghost btn-xs mt-1" data-notif-post="${esc(n.post_id)}" data-notif-id="${esc(n.id)}">Open Post</button>` : ""}
+        </div>
+      `).join("") : `<p class="text-sm text-muted">No notifications yet.</p>`}
+    </div>
+  `;
+  container.querySelector("#notif-read-all").onclick = async () => {
+    await apiFetch("/api/notifications/read-all", { method: "POST" });
+    await refreshShell();
+    renderNotificationsPage(container, state, refreshShell);
+  };
+  container.querySelectorAll("[data-notif-post]").forEach((btn) => {
+    btn.onclick = async () => {
+      await apiFetch(`/api/notifications/${btn.dataset.notifId}/read`, { method: "POST" });
+      await refreshShell();
+      openCommentsModal(btn.dataset.notifPost, state, () => {});
+    };
+  });
+}
+
+export async function renderMessagesPage(container, state, refreshShell) {
+  if (!state.user) {
+    container.innerHTML = `<div class="card"><strong>Sign in to send and read private messages.</strong></div>`;
+    return;
+  }
+  const convRes = await apiFetch("/api/conversations");
+  const convs = convRes.conversations;
+  if (!state.activeConversationId && convs.length) {
+    state.activeConversationId = convs[0].id;
+  }
+
+  container.innerHTML = `
+    <div class="card mb-3 flex-between flex-wrap">
+      <div>
+        <h2 style="margin:0;font-size:1.15rem;">Private Messages</h2>
+        <span class="text-xs text-muted">Direct conversations protected by your privacy &amp; block controls.</span>
+      </div>
+      <form id="new-chat-form" class="flex gap-2">
+        <input class="input" id="new-chat-user" placeholder="Start chat with @username" style="width:210px;" required />
+        <button class="btn btn-primary btn-sm" type="submit">Message</button>
+      </form>
+    </div>
+
+    <div class="messages-layout">
+      <div class="card" style="padding:0.65rem;">
+        ${convs.length ? convs.map((c) => `
+          <div class="conv-item ${c.id === state.activeConversationId ? "active" : ""}" data-conv-id="${esc(c.id)}">
+            <div class="flex-between">
+              <strong class="text-sm">${esc(c.peer_display_name)}</strong>
+              ${c.unread_count ? `<span class="nav-badge">${c.unread_count}</span>` : ""}
+            </div>
+            <div class="text-xs text-muted">@${esc(c.peer_username)}</div>
+            <div class="text-xs text-secondary mt-1" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.last_message || "No messages yet")}</div>
+          </div>
+        `).join("") : `<p class="text-xs text-muted">No conversations yet. Enter a username above to start one.</p>`}
+      </div>
+
+      <div class="card" id="chat-pane">
+        <div class="text-sm text-muted">Select a conversation to view messages.</div>
+      </div>
+    </div>
+  `;
+
+  container.querySelector("#new-chat-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const uname = container.querySelector("#new-chat-user").value.trim().replace(/^@/, "");
+    try {
+      const res = await apiFetch("/api/conversations", { method: "POST", body: { username: uname } });
+      state.activeConversationId = res.conversation_id;
+      renderMessagesPage(container, state, refreshShell);
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
+  container.querySelectorAll("[data-conv-id]").forEach((el) => {
+    el.onclick = () => {
+      state.activeConversationId = el.dataset.convId;
+      renderMessagesPage(container, state, refreshShell);
+    };
+  });
+
+  if (state.activeConversationId) {
+    const activeConv = convs.find((c) => c.id === state.activeConversationId);
+    const msgRes = await apiFetch(`/api/conversations/${state.activeConversationId}/messages`);
+    refreshShell();
+    const pane = container.querySelector("#chat-pane");
+    pane.innerHTML = `
+      <div class="flex-between mb-2">
+        <div>
+          <strong>${esc(activeConv?.peer_display_name || "Conversation")}</strong>
+          ${activeConv ? `<span class="text-xs text-muted">@${esc(activeConv.peer_username)}</span>` : ""}
+        </div>
+        ${activeConv ? `
+          <div class="flex gap-2">
+            <button class="btn btn-outline btn-xs" id="msg-report-user">Report</button>
+            <button class="btn btn-outline btn-xs text-danger" id="msg-block-user">Block</button>
+          </div>
+        ` : ""}
+      </div>
+      <div class="chat-scroll" id="chat-scroll">
+        ${msgRes.messages.length ? msgRes.messages.map((m) => `
+          <div class="chat-bubble ${m.sender_id === state.user.id ? "mine" : "theirs"}">
+            <div>${esc(m.body)}</div>
+            <div style="font-size:0.68rem;opacity:0.75;margin-top:2px;">${timeAgo(m.created_at)}</div>
+          </div>
+        `).join("") : `<div class="text-xs text-muted">Say hello!</div>`}
+      </div>
+      <form id="send-msg-form" class="flex gap-2 mt-2">
+        <input class="input" id="msg-input" required maxlength="2000" placeholder="Write a private message..." />
+        <button class="btn btn-primary" type="submit">Send</button>
+      </form>
+    `;
+    const scrollEl = pane.querySelector("#chat-scroll");
+    scrollEl.scrollTop = scrollEl.scrollHeight;
+
+    pane.querySelector("#send-msg-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      try {
+        await apiFetch(`/api/conversations/${state.activeConversationId}/messages`, {
+          method: "POST",
+          body: { body: pane.querySelector("#msg-input").value },
+        });
+        renderMessagesPage(container, state, refreshShell);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+    if (activeConv) {
+      pane.querySelector("#msg-report-user").onclick = () => openReportModal("user", activeConv.peer_id, state);
+      pane.querySelector("#msg-block-user").onclick = async () => {
+        if (!confirm(`Block @${activeConv.peer_username}?`)) return;
+        await apiFetch(`/api/users/${activeConv.peer_id}/block`, { method: "POST" });
+        showToast("User blocked.", "success");
+        state.activeConversationId = null;
+        renderMessagesPage(container, state, refreshShell);
+      };
+    }
+  }
+}
+
+export async function renderProfilePage(container, state, targetUsername, refreshShell) {
+  const uname = targetUsername || state.user?.username;
+  if (!uname) {
+    container.innerHTML = `
+      <div class="card text-center">
+        <h2>Join Prism Post</h2>
+        <p class="text-sm text-muted">Sign in or create an account to publish reports, follow local communities, save posts, and message reporters.</p>
+        <button class="btn btn-primary" id="prof-signin-btn">Sign In / Register</button>
+      </div>
+    `;
+    container.querySelector("#prof-signin-btn").onclick = () => openAuthModal(state, refreshShell);
+    return;
+  }
+
+  const data = await apiFetch(`/api/users/${encodeURIComponent(uname)}`);
+  const p = data.profile;
+  const activeTab = state.profileTab || "posts";
+
+  let savedPosts = [];
+  let savedStories = [];
+  if (p.is_self && activeTab === "saved") {
+    const sRes = await apiFetch("/api/users/me/saved");
+    savedPosts = sRes.posts;
+  } else if (p.is_self && activeTab === "saved_stories") {
+    const stRes = await apiFetch("/api/stories?saved=1");
+    savedStories = stRes.stories;
+  }
+
+  const rep = p.reputation || {};
+  const badges = p.badges || [];
+
+  container.innerHTML = `
+    <div class="card mb-3">
+      <div class="flex-between flex-wrap">
+        <div class="flex gap-3" style="align-items:center;">
+          ${avatarHtml(p, "avatar-lg")}
+          <div>
+            <div class="flex-center flex-wrap">
+              <h2 style="margin:0;font-size:1.3rem;">${esc(p.display_name)}</h2>
+              ${p.is_verified_badge ? `<span style="color:var(--brand-blue)" title="Verified Reporter">${ICONS.checkBadge}</span>` : ""}
+              <span class="badge">${esc(p.role)}</span>
+              ${badges.map((b) => `<span class="badge badge-verified" title="${esc(b.reason || "Awarded by Editorial Admin")}">${esc(b.badge_label)}</span>`).join("")}
+            </div>
+            <div class="text-sm text-muted">@${esc(p.username)} ${p.location_label ? `&middot; ${esc(p.location_label)}` : ""}</div>
+            <p class="text-sm mt-2 mb-2">${esc(p.bio || "Citizen reporter on Prism Post.")}</p>
+            <div class="flex gap-3 text-sm flex-wrap">
+              <span><strong>${p.posts_count}</strong> Posts</span>
+              <a href="#" id="view-followers"><strong>${p.followers_count}</strong> Followers</a>
+              <a href="#" id="view-following"><strong>${p.following_count}</strong> Following</a>
+              <span title="Computed from verified posts, accepted evidence, and corrections (never likes/followers)"><strong>${rep.score || 0}</strong> Credibility Score</span>
+            </div>
+          </div>
+        </div>
+        <div class="flex gap-2 flex-wrap">
+          ${p.is_self ? `
+            <button class="btn btn-outline btn-sm" id="edit-profile-btn">Edit Profile</button>
+            <button class="btn btn-outline btn-sm" id="privacy-prefs-btn">Language, Privacy &amp; Notifications</button>
+            <button class="btn btn-ghost btn-sm text-danger" id="logout-btn">Sign Out</button>
+          ` : state.user ? `
+            <button class="btn ${p.is_following ? "btn-outline" : "btn-primary"} btn-sm" id="prof-follow-btn">${p.is_following ? "Following" : "Follow"}</button>
+            <button class="btn btn-outline btn-sm" id="prof-msg-btn">Message</button>
+            <button class="btn btn-outline btn-sm text-danger" id="prof-block-btn">${p.is_blocked ? "Unblock" : "Block"}</button>
+            <button class="btn btn-ghost btn-sm" id="prof-report-btn">Report</button>
+          ` : ""}
+        </div>
+      </div>
+    </div>
+
+    ${p.is_self ? `
+      <div class="tab-bar">
+        <button class="tab-btn ${activeTab === "posts" ? "active" : ""}" data-ptab="posts">Published Posts</button>
+        <button class="tab-btn ${activeTab === "saved" ? "active" : ""}" data-ptab="saved">Saved Posts (Private)</button>
+        <button class="tab-btn ${activeTab === "saved_stories" ? "active" : ""}" data-ptab="saved_stories">Saved Stories</button>
+      </div>
+    ` : ""}
+
+    <div id="profile-posts-list">
+      ${activeTab === "saved_stories"
+        ? (savedStories.length
+            ? savedStories.map((st) => `<div class="card mb-2" style="cursor:pointer;" onclick="location.hash='#stories/${esc(st.id)}'"><strong>${esc(st.title)}</strong><div class="text-xs text-muted">${esc(st.location_name)} &middot; ${st.updates_count} updates</div></div>`).join("")
+            : `<div class="card text-sm text-muted">No saved stories yet.</div>`)
+        : ((activeTab === "saved" ? savedPosts : data.posts).length
+            ? (activeTab === "saved" ? savedPosts : data.posts).map((post) => renderPostCard(post, state)).join("")
+            : `<div class="card text-sm text-muted">No posts in this section yet.</div>`)
+      }
+    </div>
+  `;
+
+  bindPostInteractions(container.querySelector("#profile-posts-list"), state, () => renderProfilePage(container, state, uname, refreshShell));
+
+  container.querySelectorAll("[data-ptab]").forEach((b) => {
+    b.onclick = () => {
+      state.profileTab = b.dataset.ptab;
+      renderProfilePage(container, state, uname, refreshShell);
+    };
+  });
+
+  const openUserList = async (kind) => {
+    const res = await apiFetch(`/api/users/${p.id}/${kind}`);
+    const m = openModal(`
+      <div class="flex-between mb-3"><strong>${kind === "followers" ? "Followers" : "Following"}</strong><button class="btn btn-ghost btn-sm" id="ul-close">Close</button></div>
+      ${res.users.length ? res.users.map((u) => `
+        <div class="flex-between mb-2">
+          <a href="#profile/${esc(u.username)}" class="flex-center" data-ul-link="${esc(u.username)}">
+            ${avatarHtml(u, "avatar-sm")}
+            <div><strong class="text-sm">${esc(u.display_name)}</strong><div class="text-xs text-muted">@${esc(u.username)}</div></div>
+          </a>
+        </div>
+      `).join("") : `<p class="text-sm text-muted">None yet.</p>`}
+    `);
+    m.querySelector("#ul-close").onclick = closeModal;
+    m.querySelectorAll("[data-ul-link]").forEach((a) => {
+      a.onclick = () => closeModal();
+    });
+  };
+  container.querySelector("#view-followers").onclick = (e) => { e.preventDefault(); openUserList("followers"); };
+  container.querySelector("#view-following").onclick = (e) => { e.preventDefault(); openUserList("following"); };
+
+  if (p.is_self) {
+    container.querySelector("#logout-btn").onclick = async () => {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+      state.user = null;
+      await refreshShell();
+      window.location.hash = "#home";
+    };
+
+    container.querySelector("#edit-profile-btn").onclick = () => {
+      const locOpts = state.locations.map((l) => `<option value="${esc(l.id)}" ${l.id === p.location_id ? "selected" : ""}>${esc(l.name)}</option>`).join("");
+      const m = openModal(`
+        <div class="flex-between mb-3"><strong>Edit Profile</strong><button class="btn btn-ghost btn-sm" id="epf-close">Close</button></div>
+        <form id="avatar-form" class="mb-3">
+          <label class="form-label">Profile Picture</label>
+          <div class="flex gap-2">
+            <input class="input" type="file" name="avatar" accept="image/*" required />
+            <button class="btn btn-outline btn-sm" type="submit">Upload</button>
+          </div>
+        </form>
+        <form id="epf-form">
+          <div class="form-group"><label class="form-label">Display Name</label><input class="input" name="display_name" required value="${esc(p.display_name)}" /></div>
+          <div class="form-group"><label class="form-label">Bio</label><textarea class="textarea" name="bio">${esc(p.bio || "")}</textarea></div>
+          <div class="form-group"><label class="form-label">Profile Location</label><select class="select" name="location_id">${locOpts}</select></div>
+          <label class="flex-center text-sm mb-3"><input type="checkbox" name="show_location" ${p.show_location ? "checked" : ""} /> Show my profile location publicly</label>
+          <button class="btn btn-primary" type="submit">Save Profile</button>
+        </form>
+      `);
+      m.querySelector("#epf-close").onclick = closeModal;
+      m.querySelector("#avatar-form").onsubmit = async (ev) => {
+        ev.preventDefault();
+        try {
+          await uploadWithProgress("/api/profile/avatar", new FormData(ev.target));
+          showToast("Profile picture updated!", "success");
+          closeModal();
+          await refreshShell();
+          renderProfilePage(container, state, uname, refreshShell);
+        } catch (err) { showToast(err.message, "error"); }
+      };
+      m.querySelector("#epf-form").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        try {
+          await apiFetch("/api/profile", {
+            method: "PUT",
+            body: {
+              display_name: fd.get("display_name"),
+              bio: fd.get("bio"),
+              location_id: fd.get("location_id"),
+              show_location: fd.get("show_location") === "on",
+            },
+          });
+          closeModal();
+          showToast("Profile updated!", "success");
+          await refreshShell();
+          renderProfilePage(container, state, uname, refreshShell);
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    };
+
+    container.querySelector("#privacy-prefs-btn").onclick = () => {
+      const pr = state.preferences || {};
+      const m = openModal(`
+        <div class="flex-between mb-3"><strong>Privacy &amp; Notification Settings</strong><button class="btn btn-ghost btn-sm" id="pr-close">Close</button></div>
+        <form id="prefs-form">
+          <div class="form-group">
+            <label class="form-label">Preferred Language</label>
+            <select class="select" name="preferred_language">
+              <option value="en" ${(pr.preferred_language || "en") === "en" ? "selected" : ""}>English</option>
+              <option value="hi" ${pr.preferred_language === "hi" ? "selected" : ""}>Hindi (हिन्दी)</option>
+              <option value="mr" ${pr.preferred_language === "mr" ? "selected" : ""}>Marathi (मराठी)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Who can send you private messages?</label>
+            <select class="select" name="allow_messages_from">
+              <option value="everyone" ${pr.allow_messages_from === "everyone" ? "selected" : ""}>Everyone</option>
+              <option value="following" ${pr.allow_messages_from === "following" ? "selected" : ""}>Only people I follow</option>
+              <option value="nobody" ${pr.allow_messages_from === "nobody" ? "selected" : ""}>Nobody</option>
+            </select>
+          </div>
+          <label class="flex-center text-sm mb-2"><input type="checkbox" name="show_sensitive_content" ${pr.show_sensitive_content ? "checked" : ""} /> Show sensitive media automatically</label>
+          <label class="flex-center text-sm mb-2"><input type="checkbox" name="approximate_location_only" ${pr.approximate_location_only ? "checked" : ""} /> Default to approximate location</label>
+          <hr style="border:none;border-top:1px solid var(--border-color);margin:0.75rem 0;" />
+          <div class="text-xs fw-600 text-muted mb-2">NOTIFICATION PREFERENCES</div>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_likes" ${pr.notify_likes ? "checked" : ""} /> Likes</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_comments" ${pr.notify_comments ? "checked" : ""} /> Comments</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_replies" ${pr.notify_replies ? "checked" : ""} /> Replies</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_follows" ${pr.notify_follows ? "checked" : ""} /> New followers</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_location_updates" ${pr.notify_location_updates ? "checked" : ""} /> Followed location updates</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_category_updates" ${pr.notify_category_updates ? "checked" : ""} /> Followed category updates</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_story_updates" ${pr.notify_story_updates !== 0 ? "checked" : ""} /> Live Story updates</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_civic_updates" ${pr.notify_civic_updates !== 0 ? "checked" : ""} /> Civic Watch issue updates</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_group_activity" ${pr.notify_group_activity !== 0 ? "checked" : ""} /> Community group activity</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_poll_activity" ${pr.notify_poll_activity !== 0 ? "checked" : ""} /> Poll activity</label>
+          <label class="flex-center text-sm mb-1"><input type="checkbox" name="notify_events" ${pr.notify_events !== 0 ? "checked" : ""} /> Upcoming events</label>
+          <label class="flex-center text-sm mb-3"><input type="checkbox" name="notify_breaking_news" ${pr.notify_breaking_news ? "checked" : ""} /> Breaking news alerts</label>
+          <button class="btn btn-primary" type="submit">Save Preferences</button>
+        </form>
+      `);
+      m.querySelector("#pr-close").onclick = closeModal;
+      m.querySelector("#prefs-form").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(ev.target);
+        const body = {
+          preferred_language: fd.get("preferred_language"),
+          allow_messages_from: fd.get("allow_messages_from"),
+          show_sensitive_content: fd.get("show_sensitive_content") === "on",
+          approximate_location_only: fd.get("approximate_location_only") === "on",
+          notify_likes: fd.get("notify_likes") === "on",
+          notify_comments: fd.get("notify_comments") === "on",
+          notify_replies: fd.get("notify_replies") === "on",
+          notify_follows: fd.get("notify_follows") === "on",
+          notify_location_updates: fd.get("notify_location_updates") === "on",
+          notify_category_updates: fd.get("notify_category_updates") === "on",
+          notify_story_updates: fd.get("notify_story_updates") === "on",
+          notify_civic_updates: fd.get("notify_civic_updates") === "on",
+          notify_group_activity: fd.get("notify_group_activity") === "on",
+          notify_poll_activity: fd.get("notify_poll_activity") === "on",
+          notify_events: fd.get("notify_events") === "on",
+          notify_breaking_news: fd.get("notify_breaking_news") === "on",
+        };
+        const res = await apiFetch("/api/preferences", { method: "PUT", body });
+        state.preferences = res.preferences;
+        state.language = res.preferences.preferred_language || "en";
+        localStorage.setItem("prism_lang", state.language);
+        closeModal();
+        showToast("Settings saved!", "success");
+        renderProfilePage(container, state, uname, refreshShell);
+      };
+    };
+  } else if (state.user) {
+    container.querySelector("#prof-follow-btn").onclick = async () => {
+      await apiFetch(`/api/users/${p.id}/follow`, { method: p.is_following ? "DELETE" : "POST" });
+      renderProfilePage(container, state, uname, refreshShell);
+    };
+    container.querySelector("#prof-msg-btn").onclick = async () => {
+      try {
+        const res = await apiFetch("/api/conversations", { method: "POST", body: { user_id: p.id } });
+        state.activeConversationId = res.conversation_id;
+        window.location.hash = "#messages";
+      } catch (err) { showToast(err.message, "error"); }
+    };
+    container.querySelector("#prof-block-btn").onclick = async () => {
+      await apiFetch(`/api/users/${p.id}/block`, { method: p.is_blocked ? "DELETE" : "POST" });
+      renderProfilePage(container, state, uname, refreshShell);
+    };
+    container.querySelector("#prof-report-btn").onclick = () => openReportModal("user", p.id, state);
+  }
+}
+
+export async function renderAdminPage(container, state) {
+  if (!state.user || !["moderator", "admin"].includes(state.user.role)) {
+    container.innerHTML = `<div class="card text-danger"><strong>403 Forbidden:</strong> Authorized moderators and administrators only.</div>`;
+    return;
+  }
+
+  const [overview, postsRes, reportsRes, usersRes, evRes, ecoRes, setRes] = await Promise.all([
+    apiFetch("/api/admin/overview"),
+    apiFetch("/api/admin/posts"),
+    apiFetch("/api/admin/reports"),
+    apiFetch("/api/admin/users"),
+    apiFetch("/api/admin/evidence"),
+    apiFetch("/api/admin/ecosystem"),
+    apiFetch("/api/admin/settings"),
+  ]);
+  const s = overview.stats;
+  const an = overview.analytics || { top_locations: [], top_categories: [] };
+  const activeTab = state.adminTab || "posts";
+
+  container.innerHTML = `
+    <div class="card mb-3">
+      <h2 style="margin:0 0 0.25rem;font-size:1.25rem;">Prism Post Moderation &amp; Admin Desk</h2>
+      <div class="text-xs text-muted">Role: <strong>${esc(state.user.role.toUpperCase())}</strong> &middot; Server-enforced authorization &amp; audit trail</div>
+      <div class="grid-4 mt-3">
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Users / Posts</div><strong style="font-size:1.15rem;">${s.total_users} / ${s.total_posts}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Pending Reports / Evidence</div><strong style="font-size:1.15rem;color:var(--danger);">${s.pending_reports} / ${s.pending_evidence || 0}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Stories / Open Civic</div><strong style="font-size:1.15rem;">${s.developing_stories || 0} / ${s.open_civic_issues || 0}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Groups / Events / Polls</div><strong style="font-size:1.15rem;">${s.total_groups || 0} / ${s.total_events || 0} / ${s.total_polls || 0}</strong></div>
+      </div>
+    </div>
+
+    <div class="tab-bar">
+      <button class="tab-btn ${activeTab === "posts" ? "active" : ""}" data-admtab="posts">Posts &amp; Verification</button>
+      <button class="tab-btn ${activeTab === "evidence" ? "active" : ""}" data-admtab="evidence">Evidence &amp; Corrections (${s.pending_evidence || 0})</button>
+      <button class="tab-btn ${activeTab === "reports" ? "active" : ""}" data-admtab="reports">Reports (${s.pending_reports})</button>
+      <button class="tab-btn ${activeTab === "ecosystem" ? "active" : ""}" data-admtab="ecosystem">Stories, Civic, Groups &amp; Appeals</button>
+      <button class="tab-btn ${activeTab === "users" ? "active" : ""}" data-admtab="users">Users &amp; Badges</button>
+      <button class="tab-btn ${activeTab === "analytics" ? "active" : ""}" data-admtab="analytics">Analytics &amp; Config</button>
+      ${state.user.role === "admin" ? `<button class="tab-btn ${activeTab === "coverage" ? "active" : ""}" data-admtab="coverage">Locations &amp; Categories</button>` : ""}
+      <button class="tab-btn ${activeTab === "audit" ? "active" : ""}" data-admtab="audit">Audit Log</button>
+    </div>
+
+    <div id="admin-tab-body"></div>
+  `;
+
+  container.querySelectorAll("[data-admtab]").forEach((b) => {
+    b.onclick = () => {
+      state.adminTab = b.dataset.admtab;
+      renderAdminPage(container, state);
+    };
+  });
+
+  const body = container.querySelector("#admin-tab-body");
+
+  if (activeTab === "posts") {
+    body.innerHTML = postsRes.posts.map((p) => `
+      <div class="card mb-2">
+        <div class="flex-between flex-wrap">
+          <div>
+            <strong>${esc(p.caption)}</strong>
+            <div class="text-xs text-muted">
+              ${p.is_anonymous ? `Anonymous (Audit: @${esc(p.author.mod_attributed_username || "hidden")})` : `@${esc(p.author.username)}`}
+              &middot; ${esc(p.location.label)} &middot; ${esc(p.category.name)} &middot; Status: <strong>${esc(p.verification_status)}</strong>
+            </div>
+          </div>
+          <div class="flex gap-2 flex-wrap">
+            <button class="btn btn-teal btn-xs" data-adm-verify="${esc(p.id)}" data-st="verified">Verify</button>
+            <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="under_review">Under Review</button>
+            <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="disputed">Disputed</button>
+            <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="corrected">Corrected</button>
+            <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="community_submitted">Community</button>
+            <button class="btn ${p.is_breaking ? "btn-danger" : "btn-outline"} btn-xs" data-adm-breaking="${esc(p.id)}" data-val="${p.is_breaking ? "0" : "1"}">${p.is_breaking ? "Unset Breaking" : "Breaking"}</button>
+            <button class="btn btn-outline btn-xs" data-adm-sens="${esc(p.id)}" data-val="${p.is_sensitive ? "0" : "1"}">${p.is_sensitive ? "Unblur" : "Blur Sensitive"}</button>
+            <button class="btn btn-danger btn-xs" data-adm-remove="${esc(p.id)}" data-val="${p.visibility === "removed" ? "0" : "1"}">${p.visibility === "removed" ? "Restore" : "Remove"}</button>
+          </div>
+        </div>
+      </div>
+    `).join("");
+
+    body.querySelectorAll("[data-adm-verify]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/posts/${b.dataset.admVerify}/verify`, { method: "POST", body: { verification_status: b.dataset.st } });
+        showToast(`Status updated to ${b.dataset.st}`, "success");
+        renderAdminPage(container, state);
+      };
+    });
+    body.querySelectorAll("[data-adm-breaking]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/posts/${b.dataset.admBreaking}/breaking`, { method: "POST", body: { is_breaking: b.dataset.val === "1" } });
+        renderAdminPage(container, state);
+      };
+    });
+    body.querySelectorAll("[data-adm-sens]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/posts/${b.dataset.admSens}/sensitive`, { method: "POST", body: { is_sensitive: b.dataset.val === "1" } });
+        renderAdminPage(container, state);
+      };
+    });
+    body.querySelectorAll("[data-adm-remove]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/posts/${b.dataset.admRemove}/remove`, { method: "POST", body: { removed: b.dataset.val === "1" } });
+        renderAdminPage(container, state);
+      };
+    });
+  } else if (activeTab === "evidence") {
+    body.innerHTML = evRes.evidence.length ? evRes.evidence.map((e) => `
+      <div class="card mb-2">
+        <div class="flex-between flex-wrap">
+          <div>
+            <span class="badge">${esc((e.record_type || "evidence").toUpperCase())}</span>
+            <span class="badge badge-${e.status === "pending" ? "under_review" : "verified"}">${esc(e.status)}</span>
+            <strong class="text-sm">${esc(e.post_caption)}</strong>
+            <div class="text-xs text-muted mt-1">By @${esc(e.submitter_username)}</div>
+            <p class="text-sm mt-1 mb-0">${esc(e.evidence_text)}</p>
+          </div>
+          <div class="flex gap-2">
+            <button class="btn btn-teal btn-xs" data-ev-rev="${esc(e.id)}" data-st="accepted">Accept</button>
+            <button class="btn btn-outline btn-xs" data-ev-rev="${esc(e.id)}" data-st="rejected">Reject</button>
+          </div>
+        </div>
+      </div>
+    `).join("") : `<div class="card text-sm text-muted">No evidence or correction submissions yet.</div>`;
+    body.querySelectorAll("[data-ev-rev]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/evidence/${b.dataset.evRev}/review`, { method: "POST", body: { status: b.dataset.st } });
+        renderAdminPage(container, state);
+      };
+    });
+  } else if (activeTab === "ecosystem") {
+    body.innerHTML = `
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Live Stories (${ecoRes.stories.length})</h3>
+          ${ecoRes.stories.map((st) => `
+            <div class="flex-between mb-2">
+              <div class="text-sm"><strong>${esc(st.title)}</strong><div class="text-xs text-muted">${esc(st.location_name)} &middot; ${esc(st.status)}</div></div>
+              <div class="flex gap-1">
+                <button class="btn btn-outline btn-xs" data-eco-act="story" data-id="${esc(st.id)}" data-body='{"status":"resolved"}'>Resolve</button>
+                <button class="btn btn-danger btn-xs" data-eco-act="story" data-id="${esc(st.id)}" data-body='{"is_removed":true}'>Remove</button>
+              </div>
+            </div>
+          `).join("") || `<span class="text-xs text-muted">None.</span>`}
+        </div>
+        <div class="card">
+          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Civic Watch, Groups, Polls, Events &amp; Appeals</h3>
+          ${ecoRes.civic_issues.map((c) => `
+            <div class="flex-between mb-2">
+              <span class="text-xs">Civic: <strong>${esc(c.title)}</strong> (${esc(c.status)})</span>
+              <a href="#civic/${esc(c.id)}" class="btn btn-outline btn-xs">Manage</a>
+            </div>
+          `).join("")}
+          ${ecoRes.appeals.map((a) => `
+            <div class="flex-between mb-2">
+              <span class="text-xs">Appeal (@${esc(a.username)}): ${esc(a.reason.slice(0, 50))} [${esc(a.status)}]</span>
+              <div class="flex gap-1">
+                <button class="btn btn-teal btn-xs" data-eco-act="appeal" data-id="${esc(a.id)}" data-body='{"status":"approved"}'>Approve</button>
+                <button class="btn btn-outline btn-xs" data-eco-act="appeal" data-id="${esc(a.id)}" data-body='{"status":"rejected"}'>Reject</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+    body.querySelectorAll("[data-eco-act]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/ecosystem/${b.dataset.ecoAct}/${b.dataset.id}`, { method: "POST", body: JSON.parse(b.dataset.body) });
+        renderAdminPage(container, state);
+      };
+    });
+  } else if (activeTab === "analytics") {
+    const cfg = setRes.settings || {};
+    body.innerHTML = `
+      <div class="grid-2 mb-3">
+        <div class="card">
+          <h3 style="margin:0 0 0.6rem;font-size:1rem;">Most Active Locations</h3>
+          ${an.top_locations.map((l) => `<div class="flex-between text-sm mb-1"><span>${esc(l.name)}</span><strong>${l.posts_count} posts</strong></div>`).join("")}
+        </div>
+        <div class="card">
+          <h3 style="margin:0 0 0.6rem;font-size:1rem;">Most Active Categories</h3>
+          ${an.top_categories.map((c) => `<div class="flex-between text-sm mb-1"><span>${esc(c.name)}</span><strong>${c.posts_count} posts</strong></div>`).join("")}
+        </div>
+      </div>
+      ${state.user.role === "admin" ? `
+        <div class="card">
+          <h3 style="margin:0 0 0.75rem;font-size:1rem;">Language &amp; AI Feature Configuration</h3>
+          <form id="adm-settings-form">
+            <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_enabled" ${cfg.ai_enabled === "1" ? "checked" : ""} /> Enable AI News Summaries &amp; Context Assistant</label>
+            <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_auto_suggest_category" ${cfg.ai_auto_suggest_category === "1" ? "checked" : ""} /> Enable AI Category Suggestions</label>
+            <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_duplicate_detection" ${cfg.ai_duplicate_detection === "1" ? "checked" : ""} /> Enable Duplicate Report Detection</label>
+            <div class="form-group mt-2"><label class="form-label">Supported Languages (comma-separated)</label><input class="input" name="supported_languages" value="${esc(cfg.supported_languages || "en,hi,mr")}" /></div>
+            <button class="btn btn-primary btn-sm" type="submit">Save Platform Settings</button>
+          </form>
+        </div>
+      ` : ""}
+    `;
+    const sf = body.querySelector("#adm-settings-form");
+    if (sf) {
+      sf.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(sf);
+        await apiFetch("/api/admin/settings", {
+          method: "PUT",
+          body: {
+            settings: {
+              ai_enabled: fd.get("ai_enabled") === "on" ? "1" : "0",
+              ai_auto_suggest_category: fd.get("ai_auto_suggest_category") === "on" ? "1" : "0",
+              ai_duplicate_detection: fd.get("ai_duplicate_detection") === "on" ? "1" : "0",
+              supported_languages: fd.get("supported_languages"),
+            },
+          },
+        });
+        showToast("Platform settings saved!", "success");
+      };
+    }
+  } else if (activeTab === "reports") {
+    body.innerHTML = reportsRes.reports.length ? reportsRes.reports.map((r) => `
+      <div class="card mb-2">
+        <div class="flex-between flex-wrap">
+          <div>
+            <span class="badge">${esc(r.target_type)}</span>
+            <strong>${esc(r.reason)}</strong>
+            <span class="badge badge-${r.status === "pending" ? "under_review" : "verified"}">${esc(r.status)}</span>
+            <div class="text-xs text-muted mt-1">Reported by @${esc(r.reporter_username)} &middot; Target ID: ${esc(r.target_id)}</div>
+            <p class="text-sm mt-1 mb-0">${esc(r.details)}</p>
+          </div>
+          <div class="flex gap-2">
+            <button class="btn btn-teal btn-xs" data-rep-act="${esc(r.id)}" data-st="resolved">Resolve</button>
+            <button class="btn btn-outline btn-xs" data-rep-act="${esc(r.id)}" data-st="dismissed">Dismiss</button>
+          </div>
+        </div>
+      </div>
+    `).join("") : `<div class="card text-sm text-muted">No reports in queue.</div>`;
+    body.querySelectorAll("[data-rep-act]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/reports/${b.dataset.repAct}/review`, { method: "POST", body: { status: b.dataset.st } });
+        renderAdminPage(container, state);
+      };
+    });
+  } else if (activeTab === "users") {
+    body.innerHTML = `
+      <div class="card table-wrap">
+        <table class="data-table">
+          <thead><tr><th>User</th><th>Role</th><th>Status</th><th>Posts</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${usersRes.users.map((u) => `
+              <tr>
+                <td><strong>${esc(u.display_name)}</strong><br><span class="text-xs text-muted">@${esc(u.username)} &middot; ${esc(u.email)}</span></td>
+                <td>${esc(u.role)}</td>
+                <td>${u.is_banned ? "Banned" : u.is_suspended ? "Suspended" : "Active"} ${u.is_verified_badge ? "&middot; Verified" : ""}</td>
+                <td>${u.posts_count}</td>
+                <td>
+                  <div class="flex gap-2 flex-wrap">
+                    <button class="btn btn-outline btn-xs" data-u-susp="${esc(u.id)}" data-val="${u.is_suspended ? "0" : "1"}">${u.is_suspended ? "Unsuspend" : "Suspend"}</button>
+                    ${state.user.role === "admin" ? `
+                      <button class="btn btn-outline btn-xs" data-u-badge="${esc(u.id)}" data-val="${u.is_verified_badge ? "0" : "1"}">${u.is_verified_badge ? "Revoke Verified" : "Verify Account"}</button>
+                      <button class="btn btn-teal btn-xs" data-u-repbadge="${esc(u.id)}">Grant Reporter Badge</button>
+                      <button class="btn btn-danger btn-xs" data-u-ban="${esc(u.id)}" data-val="${u.is_banned ? "0" : "1"}">${u.is_banned ? "Unban" : "Ban"}</button>
+                    ` : ""}
+                  </div>
+                </td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+    body.querySelectorAll("[data-u-susp]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/users/${b.dataset.uSusp}/suspend`, { method: "POST", body: { suspended: b.dataset.val === "1" } });
+        renderAdminPage(container, state);
+      };
+    });
+    body.querySelectorAll("[data-u-badge]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/users/${b.dataset.uBadge}/badge`, { method: "POST", body: { verified_badge: b.dataset.val === "1" } });
+        renderAdminPage(container, state);
+      };
+    });
+    body.querySelectorAll("[data-u-repbadge]").forEach((b) => {
+      b.onclick = async () => {
+        const code = prompt("Enter badge code (community_reporter, local_contributor, trusted_contributor, verified_journalist):", "trusted_contributor");
+        if (!code) return;
+        try {
+          await apiFetch(`/api/admin/users/${b.dataset.uRepbadge}/badges`, { method: "POST", body: { badge_code: code.trim(), grant: true, reason: "Awarded by administrator" } });
+          showToast("Reporter badge granted!", "success");
+          renderAdminPage(container, state);
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    });
+    body.querySelectorAll("[data-u-ban]").forEach((b) => {
+      b.onclick = async () => {
+        await apiFetch(`/api/admin/users/${b.dataset.uBan}/ban`, { method: "POST", body: { banned: b.dataset.val === "1" } });
+        renderAdminPage(container, state);
+      };
+    });
+  } else if (activeTab === "coverage" && state.user.role === "admin") {
+    body.innerHTML = `
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin:0 0 0.75rem;font-size:1rem;">Add Coverage Location</h3>
+          <form id="add-loc-form">
+            <div class="form-group"><label class="form-label">Location Name</label><input class="input" name="name" required placeholder="e.g., Kelve Beach" /></div>
+            <div class="grid-2">
+              <div class="form-group"><label class="form-label">District</label><input class="input" name="district" value="Palghar" /></div>
+              <div class="form-group"><label class="form-label">State</label><input class="input" name="state" value="Maharashtra" /></div>
+            </div>
+            <div class="grid-2">
+              <div class="form-group"><label class="form-label">Country</label><input class="input" name="country" value="India" /></div>
+              <div class="form-group"><label class="form-label">Type</label><select class="select" name="area_type"><option value="town">Town</option><option value="city">City</option><option value="area">Area</option><option value="taluka">Taluka</option></select></div>
+            </div>
+            <label class="flex-center text-sm mb-3"><input type="checkbox" name="is_primary_coverage" checked /> Priority Primary Coverage</label>
+            <button class="btn btn-primary" type="submit">Add Location</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 0.75rem;font-size:1rem;">Add Post Category</h3>
+          <form id="add-cat-form">
+            <div class="form-group"><label class="form-label">Category Name</label><input class="input" name="name" required placeholder="e.g., Environment &amp; Heritage" /></div>
+            <div class="form-group"><label class="form-label">Description</label><textarea class="textarea" name="description"></textarea></div>
+            <div class="form-group"><label class="form-label">Accent Color</label><input class="input" type="color" name="color" value="#0d9488" /></div>
+            <label class="flex-center text-sm mb-3"><input type="checkbox" name="allow_anonymous" /> Allow Anonymous Reporting</label>
+            <button class="btn btn-teal" type="submit">Add Category</button>
+          </form>
+        </div>
+      </div>
+    `;
+    body.querySelector("#add-loc-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      await apiFetch("/api/admin/locations", {
+        method: "POST",
+        body: {
+          name: fd.get("name"),
+          district: fd.get("district"),
+          state: fd.get("state"),
+          country: fd.get("country"),
+          area_type: fd.get("area_type"),
+          is_primary_coverage: fd.get("is_primary_coverage") === "on",
+        },
+      });
+      const locs = await apiFetch("/api/locations");
+      state.locations = locs.locations;
+      showToast("Location added!", "success");
+      ev.target.reset();
+    };
+    body.querySelector("#add-cat-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      await apiFetch("/api/admin/categories", {
+        method: "POST",
+        body: {
+          name: fd.get("name"),
+          description: fd.get("description"),
+          color: fd.get("color"),
+          allow_anonymous: fd.get("allow_anonymous") === "on",
+        },
+      });
+      const cats = await apiFetch("/api/categories");
+      state.categories = cats.categories;
+      showToast("Category added!", "success");
+      ev.target.reset();
+    };
+  } else {
+    body.innerHTML = `
+      <div class="card">
+        ${overview.recent_actions.length ? overview.recent_actions.map((a) => `
+          <div class="comment-item">
+            <div class="flex-between text-xs text-muted">
+              <span>@${esc(a.moderator_username)} &middot; <strong>${esc(a.action)}</strong> on ${esc(a.target_type)} (${esc(a.target_id)})</span>
+              <span>${timeAgo(a.created_at)}</span>
+            </div>
+            ${a.reason ? `<div class="text-sm mt-1">${esc(a.reason)}</div>` : ""}
+          </div>
+        `).join("") : `<p class="text-sm text-muted">No moderation actions logged yet.</p>`}
+      </div>
+    `;
+  }
+}

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="Prism Post logo mark">
+  <defs>
+    <linearGradient id="ppPrismGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="52%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="ppFacetLight" x1="32" y1="6" x2="54" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#14B8A6" stop-opacity="0.15"/>
+    </linearGradient>
+  </defs>
+  <!-- Outer geometric prism crystal -->
+  <polygon points="32,4 56,18 56,46 32,60 8,46 8,18" fill="url(#ppPrismGrad)" rx="4"/>
+  <!-- Top-right refraction facet -->
+  <polygon points="32,4 56,18 32,32" fill="url(#ppFacetLight)"/>
+  <!-- Bottom-left refraction facet -->
+  <polygon points="8,46 32,60 32,32" fill="#0F172A" fill-opacity="0.16"/>
+  <!-- Integrated PP Monogram forming the prism's internal structure -->
+  <!-- Left P integrated along the left & center prism facet -->
+  <path d="M18 46V19L30 13L30 29L22.5 33" stroke="#FFFFFF" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right P mirrored/offset along the center-right prism facet -->
+  <path d="M33.5 51V24L45.5 18L45.5 34L38 38" stroke="#FFFFFF" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Subtle central refraction beam tying both P stems into the prism apex -->
+  <line x1="32" y1="4" x2="32" y2="60" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+</svg>
