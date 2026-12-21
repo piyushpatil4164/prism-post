@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+.env
+.prism_secret
+*.db
+*.db-wal
+*.db-shm
+uploads/*
+!uploads/.gitkeep

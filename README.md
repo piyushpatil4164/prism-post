@@ -1,1 +1,67 @@
-# prism-post
+# Prism Post — *The World Through Your Lens.*
+
+**See It. Share It. Shape It.**
+
+Prism Post is a full-stack, community-driven social news and citizen journalism platform combining Instagram-style visual storytelling with newsroom verification standards, privacy-first location discovery, and role-based moderation.
+
+Initial primary coverage prioritizes **Mumbai and the entire Palghar District, Maharashtra, India** (Mumbai, Vasai, Virar, Nalasopara, Palghar, Boisar, Dahanu, Jawhar, Wada, Vikramgad, Mokhada, Talasari, Safale, Manor), while remaining architected for global expansion.
+
+---
+
+## Tech Stack
+
+- **Backend:** Python, Starlette (ASGI), Uvicorn, `itsdangerous` signed session cookies + server-side token revocation, PBKDF2-SHA256 password hashing, Pillow image validation & EXIF privacy stripping, HTTP Range video streaming.
+- **Database:** SQLite (WAL mode + strict foreign keys) for instant zero-config local execution, plus full PostgreSQL / Supabase production migration with Row-Level Security policies (`migrations/001_initial_postgres.sql`).
+- **Frontend:** Responsive SPA (`static/index.html`, `static/css/styles.css`, modular ES modules under `static/js/`) with Light & Dark themes, geometric **PP** Prism SVG branding, desktop sidebar + right rail, and mobile bottom navigation.
+
+---
+
+## Quick Start (Local Development)
+
+1. **Install dependencies** (if not already installed):
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+2. **Configure environment** (optional for local dev):
+   Copy `.env.example` to `.env` and customize `PRISM_SECRET_KEY`, admin credentials, Google OAuth, or SMTP settings.
+
+3. **Run the server**:
+   ```bash
+   python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+   ```
+   Open `http://127.0.0.1:8000` in your browser.
+
+4. **Default Bootstrap Accounts** (local dev):
+   - **Administrator:** `admin@prismpost.org` / `PrismAdmin!2026` (override via `PRISM_ADMIN_EMAIL` & `PRISM_ADMIN_PASSWORD`)
+   - **Moderator:** `mod@prismpost.org` / `PrismAdmin!2026`
+
+---
+
+## Running Automated Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+---
+
+## Third-Party Setup (Google OAuth, SMTP, AI & Translation)
+
+- **Google OAuth 2.0:** Create an OAuth Web Client in Google Cloud Console, set authorized redirect URI to `<PRISM_BASE_URL>/api/auth/google/callback`, and populate `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env`.
+- **SMTP Email Delivery:** Populate `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` in `.env`. When `SMTP_HOST` is blank, email verification and password reset flows expose local preview tokens so all journeys remain testable without external mail servers.
+- **AI Summaries, Context Q&A & Multilingual Translation (EN / HI / MR):** Set `GROQ_API_KEY` (or `OPENAI_API_KEY`) and optionally `TRANSLATE_API_URL` (e.g., LibreTranslate endpoint) in `.env`. When unset, Prism Post automatically uses deterministic local extractive summaries, duplicate-keyword detection, and phrase-preview translation without inventing facts or auto-verifying reports.
+
+---
+
+## Database Migrations
+
+- **SQLite (automatic on startup):** `app/database.py` runs `migrations/001_initial_sqlite.sql` and `migrations/002_upgrade_sqlite.sql` idempotently while preserving all existing tables and rows.
+- **PostgreSQL / Supabase:** Apply `migrations/001_initial_postgres.sql` followed by `migrations/002_upgrade_postgres.sql`.
+
+---
+
+## Production Deployment
+
+- **Docker:** `docker build -t prism-post . && docker run -p 8000:8000 --env-file .env prism-post`
+- **PostgreSQL / Supabase:** Apply `migrations/001_initial_postgres.sql` to provision all tables, indexes, and RLS policies.
