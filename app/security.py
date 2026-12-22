@@ -110,6 +110,11 @@ def is_rate_limit_enabled() -> bool:
     return os.getenv("PRISM_RATE_LIMIT_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
 
 
+def get_client_ip(request: Request) -> str:
+    fwd_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    return fwd_for or (request.client.host if request.client else "unknown")
+
+
 def attach_session_cookie(response: Response, signed_cookie: str) -> None:
     is_secure = settings.BASE_URL.startswith("https://")
     response.set_cookie(

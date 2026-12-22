@@ -1158,6 +1158,148 @@ class PrismPostEndToEndTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0], expected_posts)
         shutdown_db(iso_db)
 
+    def test_15_priority1_auth_guards_and_public_translation_abuse_protection(self):
+        from starlette.requests import Request
+
+        # Ensure anonymous client
+        self.client.post("/api/auth/logout")
+        rate_limiter.reset()
+
+        # 1. Unauthenticated POST /api/posts returns 401 BEFORE multipart form parsing
+        with patch.object(
+            Request,
+            "form",
+            side_effect=AssertionError("Request.form() must not be called for unauthenticated POST /api/posts"),
+        ):
+            unauth_post = self.client.post(
+                "/api/posts",
+                data={"caption": "Should fail before parsing"},
+                files=[("media", ("unauth.png", _make_png_bytes((220, 38, 38)), "image/png"))],
+            )
+            self.assertEqual(unauth_post.status_code, 401)
+            unauth_empty = self.client.post("/api/posts", json={})
+            self.assertEqual(unauth_empty.status_code, 401)
+
+        # 2. Unauthenticated AI category suggestion & duplicate detection return 401
+        unauth_sug = self.client.post(
+            "/api/ai/suggest-category",
+            json={"caption": "Heavy rain flooding in Vasai"},
+        )
+        self.assertEqual(unauth_sug.status_code, 401)
+        unauth_dup = self.client.post(
+            "/api/ai/check-duplicate",
+            json={"caption": "Water pipeline repair Boisar", "location_id": "loc-boisar", "category_id": "cat-issues"},
+        )
+        self.assertEqual(unauth_dup.status_code, 401)
+
+        # 3. Public visitor translation works for publicly accessible content
+        pub_tr = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.41"},
+            json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "hi"},
+        )
+        self.assertEqual(pub_tr.status_code, 200)
+        self.assertEqual(pub_tr.json()["target_language"], "hi")
+
+        # Unsupported target language returns 400
+        bad_lang = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.41"},
+            json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "xx"},
+        )
+        self.assertEqual(bad_lang.status_code, 400)
+
+        # Pending event cannot be translated by unauthenticated visitors (404)
+        pending_tr = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.41"},
+            json={"source_type": "event", "source_id": self.__class__.pending_event_id, "target_language": "hi"},
+        )
+        self.assertEqual(pending_tr.status_code, 404)
+
+        # Cache hit remains fast and does NOT trigger external generator or consume uncached budget
+        with patch("app.routes_ecosystem.generate_translation", side_effect=AssertionError("Should use cached translation")):
+            cached_tr = self.client.post(
+                "/api/translate",
+                headers={"x-forwarded-for": "198.51.100.42"},
+                json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "hi"},
+            )
+            self.assertEqual(cached_tr.status_code, 200)
+
+        # 4. Authenticated post creation, AI endpoints, and followers-only post protection
+        login = self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        self.assertEqual(login.status_code, 200)
+
+        auth_sug = self.client.post(
+            "/api/ai/suggest-category",
+            json={"caption": "Road traffic diversion near Vasai", "description": "Heavy bus delay"},
+        )
+        self.assertEqual(auth_sug.status_code, 200)
+        self.assertEqual(auth_sug.json()["suggested_category_id"], "cat-traffic")
+
+        auth_dup = self.client.post(
+            "/api/ai/check-duplicate",
+            json={"caption": "Water pipeline repair Boisar", "location_id": "loc-boisar", "category_id": "cat-issues"},
+        )
+        self.assertEqual(auth_dup.status_code, 200)
+
+        priv_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Followers only community update #boisar",
+                "description": "Internal coordination note",
+                "category_id": "cat-issues",
+                "location_id": "loc-boisar",
+                "visibility": "followers",
+            },
+            files=[("media", ("priv.png", _make_png_bytes((20, 184, 166)), "image/png"))],
+        )
+        self.assertEqual(priv_post.status_code, 201)
+        priv_id = priv_post.json()["post"]["id"]
+
+        # Log out and verify followers-only post cannot be translated by unauthenticated callers (403)
+        self.client.post("/api/auth/logout")
+        priv_tr = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.43"},
+            json={"source_type": "post", "source_id": priv_id, "target_language": "mr"},
+        )
+        self.assertEqual(priv_tr.status_code, 403)
+
+        # 5. Abuse protection: uncached anonymous translations hit 429 + Retry-After after 8 cache misses
+        rate_limiter.reset()
+        try:
+            # Create 9 unique public posts as authenticated user to test 9 uncached anonymous translations
+            self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+            public_ids = []
+            for idx in range(9):
+                r_p = self.client.post(
+                    "/api/posts",
+                    data={
+                        "caption": f"Public translation test update {idx}",
+                        "category_id": "cat-other",
+                        "location_id": "loc-mumbai",
+                    },
+                )
+                self.assertEqual(r_p.status_code, 201)
+                public_ids.append(r_p.json()["post"]["id"])
+            self.client.post("/api/auth/logout")
+
+            statuses = []
+            for pid in public_ids:
+                tr_resp = self.client.post(
+                    "/api/translate",
+                    headers={"x-forwarded-for": "198.51.100.55"},
+                    json={"source_type": "post", "source_id": pid, "target_language": "mr"},
+                )
+                statuses.append(tr_resp.status_code)
+                if tr_resp.status_code == 429:
+                    self.assertIn("retry-after", tr_resp.headers)
+            self.assertEqual(statuses[:8], [200] * 8)
+            self.assertEqual(statuses[8], 429)
+        finally:
+            rate_limiter.reset()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
