@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import mimetypes
 import secrets
@@ -14,6 +15,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from app.backup import get_backup_health, run_scheduled_backup_if_due
 from app.config import settings
 from app.database import init_db, run_db_async, shutdown_db
 from app.routes_admin import admin_routes
@@ -149,13 +151,36 @@ class SecurityAndHardeningMiddleware:
         await self.app(scope, receive, send_with_headers)
 
 
+async def _daily_backup_loop() -> None:
+    """Periodic background runner invoking WAL-safe SQLite backup when cooldown allows."""
+    await asyncio.sleep(settings.BACKUP_STARTUP_DELAY_SECONDS)
+    while True:
+        try:
+            await anyio.to_thread.run_sync(run_scheduled_backup_if_due)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Unexpected error in scheduled backup loop: %s", exc)
+        await asyncio.sleep(3600)
+
+
 @asynccontextmanager
 async def lifespan(app):
     await anyio.to_thread.run_sync(init_db)
+    backup_task: asyncio.Task[None] | None = None
+    if settings.is_auto_backup_enabled():
+        backup_task = asyncio.create_task(_daily_backup_loop())
+        logger.info("Scheduled daily SQLite backup task enabled (interval=%.1fh)", settings.BACKUP_INTERVAL_HOURS)
     logger.info("Prism Post runtime started")
     try:
         yield
     finally:
+        if backup_task is not None:
+            backup_task.cancel()
+            try:
+                await backup_task
+            except asyncio.CancelledError:
+                pass
         await anyio.to_thread.run_sync(shutdown_db)
         logger.info("Prism Post runtime shutdown complete")
 
@@ -197,7 +222,22 @@ async def health_check(request: Request):
     except sqlite3.Error as exc:
         logger.error("Health check database failure: %s", exc)
         return JSONResponse({"status": "error", "app": settings.APP_NAME, "db": "unavailable"}, status_code=503)
-    return JSONResponse({"status": "ok" if ok else "error", "app": settings.APP_NAME, "db": "ok" if ok else "error"})
+
+    backup_state = "unknown"
+    try:
+        bk = await anyio.to_thread.run_sync(get_backup_health)
+        backup_state = bk.get("health", "unknown")
+    except Exception as exc:
+        logger.warning("Backup health summary unavailable: %s", exc)
+
+    return JSONResponse(
+        {
+            "status": "ok" if ok else "error",
+            "app": settings.APP_NAME,
+            "db": "ok" if ok else "error",
+            "backup": backup_state,
+        }
+    )
 
 
 async def serve_upload(request: Request):
