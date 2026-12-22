@@ -2,6 +2,7 @@ import sqlite3
 import uuid
 import hashlib
 import os
+import secrets
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -297,13 +298,18 @@ def _ensure_admin_account(conn: sqlite3.Connection) -> None:
     if existing:
         return
 
+    admin_pw = os.getenv("PRISM_ADMIN_PASSWORD", settings.ADMIN_PASSWORD).strip()
+    if not admin_pw:
+        # Never seed a hardcoded predictable password; generate an ephemeral random password when unset.
+        admin_pw = secrets.token_urlsafe(20)
+
     admin_id = "user-admin-001"
     conn.execute(
         """
         INSERT INTO users (id, username, email, password_hash, email_verified)
         VALUES (?, ?, ?, ?, 1)
         """,
-        (admin_id, settings.ADMIN_USERNAME, settings.ADMIN_EMAIL, hash_password(settings.ADMIN_PASSWORD)),
+        (admin_id, settings.ADMIN_USERNAME, settings.ADMIN_EMAIL, hash_password(admin_pw)),
     )
     conn.execute(
         """

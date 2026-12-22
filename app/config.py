@@ -87,10 +87,13 @@ class Settings:
     ALLOWED_IMAGE_MIMES: set[str] = {"image/jpeg", "image/png", "image/webp", "image/gif"}
     ALLOWED_VIDEO_MIMES: set[str] = {"video/mp4", "video/webm", "video/quicktime"}
 
-    # Bootstrap admin credentials (override in production via env)
+    # Bootstrap admin credentials (PRISM_ADMIN_PASSWORD must be supplied via env on fresh DB)
     ADMIN_EMAIL: str = os.getenv("PRISM_ADMIN_EMAIL", "admin@prismpost.org")
     ADMIN_USERNAME: str = os.getenv("PRISM_ADMIN_USERNAME", "prism_admin")
-    ADMIN_PASSWORD: str = os.getenv("PRISM_ADMIN_PASSWORD", "PrismAdmin!2026")
+    ADMIN_PASSWORD: str = os.getenv("PRISM_ADMIN_PASSWORD", "").strip()
+
+    def __init__(self) -> None:
+        self.ADMIN_PASSWORD = os.getenv("PRISM_ADMIN_PASSWORD", "").strip()
 
 
 settings = Settings()

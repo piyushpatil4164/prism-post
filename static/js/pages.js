@@ -960,7 +960,7 @@ export async function renderProfilePage(container, state, targetUsername, refres
     <div id="profile-posts-list">
       ${activeTab === "saved_stories"
         ? (savedStories.length
-            ? savedStories.map((st) => `<div class="card mb-2" style="cursor:pointer;" onclick="location.hash='#stories/${esc(st.id)}'"><strong>${esc(st.title)}</strong><div class="text-xs text-muted">${esc(st.location_name)} &middot; ${st.updates_count} updates</div></div>`).join("")
+            ? savedStories.map((st) => `<div class="card mb-2" style="cursor:pointer;" data-hash-nav="#stories/${esc(st.id)}"><strong>${esc(st.title)}</strong><div class="text-xs text-muted">${esc(st.location_name)} &middot; ${st.updates_count} updates</div></div>`).join("")
             : `<div class="card text-sm text-muted">No saved stories yet.</div>`)
         : ((activeTab === "saved" ? savedPosts : data.posts).length
             ? (activeTab === "saved" ? savedPosts : data.posts).map((post) => renderPostCard(post, state)).join("")

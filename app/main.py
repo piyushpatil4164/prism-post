@@ -1,6 +1,8 @@
 import mimetypes
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
@@ -17,10 +19,40 @@ from app.routes_ecosystem import ecosystem_routes
 from app.routes_posts import post_routes
 from app.routes_social import social_routes
 from app.routes_users import user_routes
+from app.security import CSRF_COOKIE_NAME, is_rate_limit_enabled, rate_limiter
+
+_CSP_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data: blob: https:; "
+    "media-src 'self' blob:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'self'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+_CSRF_EXEMPT_PATHS = {
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/forgot-password",
+    "/api/auth/reset-password",
+    "/api/auth/verify-email",
+}
+
+_AUTH_RATE_PATHS = {
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/forgot-password",
+    "/api/auth/reset-password",
+    "/api/auth/resend-verification",
+}
 
 
-class SecurityHeadersMiddleware:
-    """Pure ASGI middleware that injects security headers without wrapping response streams."""
+class SecurityAndHardeningMiddleware:
+    """Pure ASGI middleware enforcing security headers, rate limiting, and CSRF/Origin protection."""
 
     def __init__(self, app):
         self.app = app
@@ -30,15 +62,75 @@ class SecurityHeadersMiddleware:
             await self.app(scope, receive, send)
             return
 
+        request = Request(scope)
+        method = request.method.upper()
+        path = request.url.path
+
+        # 1. Origin & CSRF checks for state-changing requests
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin:
+                req_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+                origin_host = urlparse(origin).netloc.lower()
+                if req_host and origin_host and origin_host != req_host:
+                    resp = JSONResponse({"detail": "Cross-origin request rejected."}, status_code=403)
+                    await resp(scope, receive, send)
+                    return
+
+            if path.startswith("/api/") and path not in _CSRF_EXEMPT_PATHS:
+                if request.cookies.get(settings.SESSION_COOKIE_NAME):
+                    csrf_cookie = request.cookies.get(CSRF_COOKIE_NAME, "")
+                    csrf_header = request.headers.get("x-csrf-token", "")
+                    if not csrf_cookie or not csrf_header or not secrets.compare_digest(csrf_cookie, csrf_header):
+                        resp = JSONResponse({"detail": "CSRF validation failed."}, status_code=403)
+                        await resp(scope, receive, send)
+                        return
+
+        # 2. Sliding-window rate limiting on auth & sensitive mutations
+        if is_rate_limit_enabled() and method in {"POST", "PUT", "PATCH", "DELETE"}:
+            fwd_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            client_ip = fwd_for or (request.client.host if request.client else "unknown")
+            if path in _AUTH_RATE_PATHS:
+                allowed, retry_after = rate_limiter.check(f"auth:{client_ip}", limit=15, window_seconds=60)
+                if not allowed:
+                    resp = JSONResponse(
+                        {"detail": "Too many authentication requests. Please try again shortly."},
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            elif path in {"/api/posts", "/api/reports", "/api/translate"} or path.startswith("/api/ai/") or path.endswith("/messages"):
+                allowed, retry_after = rate_limiter.check(f"write:{client_ip}", limit=40, window_seconds=60)
+                if not allowed:
+                    resp = JSONResponse(
+                        {"detail": "Rate limit exceeded. Please slow down and try again."},
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+        is_https = (
+            settings.BASE_URL.startswith("https://")
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+            or request.url.scheme == "https"
+        )
+
         async def send_with_headers(message):
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
                 existing = {k.lower() for k, _ in headers}
-                for key, val in [
+                pairs = [
                     (b"x-content-type-options", b"nosniff"),
                     (b"x-frame-options", b"SAMEORIGIN"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
-                ]:
+                    (b"permissions-policy", b"geolocation=(self), camera=(), microphone=()"),
+                    (b"content-security-policy", _CSP_POLICY.encode("ascii")),
+                ]
+                if is_https:
+                    pairs.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
+                for key, val in pairs:
                     if key not in existing:
                         headers.append((key, val))
                 message = {**message, "headers": headers}
@@ -141,7 +233,7 @@ def create_app() -> Starlette:
         lifespan=lifespan,
         exception_handlers={HTTPException: http_exception_handler},
     )
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityAndHardeningMiddleware)
     return app
 
 

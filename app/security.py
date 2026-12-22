@@ -1,6 +1,10 @@
 import hashlib
+import os
 import re
 import secrets
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -71,20 +75,79 @@ def create_session(conn: Any, user_id: str) -> str:
     return _serializer.dumps({"uid": user_id, "tok": raw_token})
 
 
+CSRF_COOKIE_NAME = "prism_csrf"
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by (bucket, client_ip)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, key: str, limit: int, window_seconds: int) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            q = self._hits[key]
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(window_seconds - (now - q[0])) + 1)
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def is_rate_limit_enabled() -> bool:
+    return os.getenv("PRISM_RATE_LIMIT_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+
+
 def attach_session_cookie(response: Response, signed_cookie: str) -> None:
+    is_secure = settings.BASE_URL.startswith("https://")
     response.set_cookie(
         key=settings.SESSION_COOKIE_NAME,
         value=signed_cookie,
         max_age=settings.SESSION_MAX_AGE_SECONDS,
         httponly=True,
         samesite="lax",
-        secure=settings.BASE_URL.startswith("https://"),
+        secure=is_secure,
+        path="/",
+    )
+    response.set_cookie(
+        key=CSRF_COOKIE_NAME,
+        value=secrets.token_urlsafe(24),
+        max_age=settings.SESSION_MAX_AGE_SECONDS,
+        httponly=False,
+        samesite="lax",
+        secure=is_secure,
         path="/",
     )
 
 
+def ensure_csrf_cookie(request: Request, response: Response) -> None:
+    if request.cookies.get(settings.SESSION_COOKIE_NAME) and not request.cookies.get(CSRF_COOKIE_NAME):
+        response.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=secrets.token_urlsafe(24),
+            max_age=settings.SESSION_MAX_AGE_SECONDS,
+            httponly=False,
+            samesite="lax",
+            secure=settings.BASE_URL.startswith("https://"),
+            path="/",
+        )
+
+
 def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=settings.SESSION_COOKIE_NAME, path="/")
+    response.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
 
 
 def revoke_session_from_request(conn: Any, request: Request) -> None:

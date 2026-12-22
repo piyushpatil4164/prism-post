@@ -13,10 +13,12 @@ from PIL import Image
 _TMP_DIR = tempfile.TemporaryDirectory()
 os.environ["PRISM_DB_PATH"] = str(Path(_TMP_DIR.name) / "test_prism.db")
 os.environ["PRISM_UPLOADS_DIR"] = str(Path(_TMP_DIR.name) / "uploads")
+os.environ.setdefault("PRISM_ADMIN_PASSWORD", "TestAdmin!2026")
 
-from app.config import settings  # noqa: E402
+from app.config import Settings, settings  # noqa: E402
 from app.database import init_db  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.security import rate_limiter  # noqa: E402
 
 
 def _make_png_bytes(color=(37, 99, 235)) -> bytes:
@@ -36,7 +38,13 @@ class _SyncASGIClient:
             base_url="http://testserver",
         )
 
-    def request(self, method: str, url: str, **kwargs):
+    def request(self, method: str, url: str, auto_csrf: bool = True, **kwargs):
+        if auto_csrf and method.upper() in {"POST", "PUT", "PATCH", "DELETE"}:
+            headers = dict(kwargs.pop("headers", {}) or {})
+            csrf = self.client.cookies.get("prism_csrf")
+            if csrf and "X-CSRF-Token" not in headers and "x-csrf-token" not in headers:
+                headers["X-CSRF-Token"] = csrf
+            kwargs["headers"] = headers
         return self.runner.run(self.client.request(method, url, **kwargs))
 
     def get(self, url: str, **kwargs):
@@ -67,6 +75,9 @@ class PrismPostEndToEndTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.client.close()
         _TMP_DIR.cleanup()
+
+    def setUp(self):
+        rate_limiter.reset()
 
     def test_01_health_and_frontend_assets(self):
         r = self.client.get("/")
@@ -534,6 +545,69 @@ class PrismPostEndToEndTests(unittest.TestCase):
         ov = self.client.get("/api/admin/overview").json()
         self.assertIn("analytics", ov)
         self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "1"}}).status_code, 200)
+
+    def test_10_security_hardening_headers_csrf_ratelimit_and_sql_params(self):
+        # 1. Security headers (CSP without unsafe-inline scripts, HSTS on HTTPS, Permissions-Policy)
+        h_resp = self.client.get("/", headers={"x-forwarded-proto": "https"})
+        self.assertEqual(h_resp.status_code, 200)
+        csp = h_resp.headers.get("content-security-policy", "")
+        self.assertIn("script-src 'self'", csp)
+        self.assertNotIn("script-src 'self' 'unsafe-inline'", csp)
+        self.assertIn("strict-transport-security", h_resp.headers)
+        self.assertIn("permissions-policy", h_resp.headers)
+
+        # 2. CSRF & Origin enforcement for authenticated cookie sessions
+        login = self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        self.assertEqual(login.status_code, 200)
+        self.assertTrue(self.client.client.cookies.get("prism_csrf"))
+
+        # Missing X-CSRF-Token on authenticated POST -> 403
+        no_csrf = self.client.post(
+            "/api/posts",
+            auto_csrf=False,
+            data={"caption": "Should fail CSRF", "category_id": "cat-other", "location_id": "loc-mumbai"},
+        )
+        self.assertEqual(no_csrf.status_code, 403)
+        self.assertIn("CSRF", no_csrf.json()["detail"])
+
+        # Cross-origin Origin header -> 403
+        bad_origin = self.client.post(
+            "/api/posts",
+            headers={"Origin": "https://evil.example"},
+            data={"caption": "Should fail origin", "category_id": "cat-other", "location_id": "loc-mumbai"},
+        )
+        self.assertEqual(bad_origin.status_code, 403)
+
+        # 3. Parameterized for_you feed executes cleanly when authenticated
+        fy = self.client.get("/api/posts?feed=for_you")
+        self.assertEqual(fy.status_code, 200)
+
+        # 4. Rate limiter enforces 429 + Retry-After on repeated auth requests
+        rate_limiter.reset()
+        try:
+            statuses = []
+            for _ in range(16):
+                r = self.client.post(
+                    "/api/auth/login",
+                    headers={"x-forwarded-for": "203.0.113.99"},
+                    json={"identifier": "nonexistent@example.com", "password": "WrongPassword123"},
+                )
+                statuses.append(r.status_code)
+                if r.status_code == 429:
+                    self.assertIn("retry-after", r.headers)
+                    break
+            self.assertIn(429, statuses)
+        finally:
+            rate_limiter.reset()
+
+        # 5. No hardcoded static admin password fallback when PRISM_ADMIN_PASSWORD is unset
+        orig_pw = os.environ.pop("PRISM_ADMIN_PASSWORD", None)
+        try:
+            fresh_settings = Settings()
+            self.assertEqual(fresh_settings.ADMIN_PASSWORD, "")
+        finally:
+            if orig_pw is not None:
+                os.environ["PRISM_ADMIN_PASSWORD"] = orig_pw
 
 
 if __name__ == "__main__":

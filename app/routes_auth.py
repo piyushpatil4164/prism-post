@@ -13,6 +13,7 @@ from app.security import (
     attach_session_cookie,
     clear_session_cookie,
     create_session,
+    ensure_csrf_cookie,
     get_current_user,
     require_user,
     revoke_session_from_request,
@@ -343,7 +344,9 @@ async def me(request: Request):
                     "google_oauth_enabled": bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET),
                 }
             )
-        return JSONResponse(_build_me_payload(conn, user))
+        resp = JSONResponse(_build_me_payload(conn, user))
+        ensure_csrf_cookie(request, resp)
+        return resp
 
 
 async def google_oauth_start(request: Request):

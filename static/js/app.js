@@ -350,6 +350,12 @@ async function init() {
   }
 
   window.addEventListener("hashchange", route);
+  document.addEventListener("click", (ev) => {
+    const navEl = ev.target.closest("[data-hash-nav]");
+    if (navEl) {
+      window.location.hash = navEl.dataset.hashNav;
+    }
+  });
 
   await handleQueryTokens();
   await refreshSessionAndMeta();

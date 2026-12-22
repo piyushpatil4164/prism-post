@@ -19,12 +19,29 @@ export function timeAgo(iso) {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
 
+function getCookie(name) {
+  const prefix = `${name}=`;
+  const parts = (document.cookie || "").split(";");
+  for (const raw of parts) {
+    const item = raw.trim();
+    if (item.startsWith(prefix)) {
+      return decodeURIComponent(item.slice(prefix.length));
+    }
+  }
+  return "";
+}
+
 export async function apiFetch(url, options = {}) {
   const opts = {
     credentials: "same-origin",
     headers: { ...(options.headers || {}) },
     ...options,
   };
+  const method = (opts.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && !opts.headers["X-CSRF-Token"]) {
+    const csrf = getCookie("prism_csrf");
+    if (csrf) opts.headers["X-CSRF-Token"] = csrf;
+  }
   if (opts.body && !(opts.body instanceof FormData) && typeof opts.body !== "string") {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(opts.body);
@@ -51,6 +68,8 @@ export function uploadWithProgress(url, formData, onProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
     xhr.withCredentials = true;
+    const csrf = getCookie("prism_csrf");
+    if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && onProgress) {
         onProgress(Math.round((ev.loaded / ev.total) * 100));

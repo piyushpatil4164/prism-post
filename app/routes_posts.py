@@ -241,6 +241,7 @@ async def list_posts(request: Request):
             )
             params.extend([like_q] * 8)
 
+        order_params: list[Any] = []
         order_clause = "ps.is_breaking DESC, ps.created_at DESC"
         if feed == "following":
             if not viewer_id:
@@ -286,19 +287,20 @@ async def list_posts(request: Request):
         elif feed == "for_you":
             if viewer_id:
                 # Boost followed users, followed categories, followed locations, and primary Mumbai/Palghar coverage
-                order_clause = f"""(
+                order_clause = """(
                     (CASE WHEN ps.is_breaking = 1 THEN 8 ELSE 0 END) +
-                    (CASE WHEN ps.is_anonymous = 0 AND EXISTS(SELECT 1 FROM followers f WHERE f.follower_id = '{viewer_id}' AND f.following_id = ps.author_id) THEN 6 ELSE 0 END) +
-                    (CASE WHEN EXISTS(SELECT 1 FROM category_follows cf WHERE cf.user_id = '{viewer_id}' AND cf.category_id = ps.category_id) THEN 5 ELSE 0 END) +
-                    (CASE WHEN EXISTS(SELECT 1 FROM location_follows lf WHERE lf.user_id = '{viewer_id}' AND lf.location_id = ps.location_id) THEN 5 ELSE 0 END) +
+                    (CASE WHEN ps.is_anonymous = 0 AND EXISTS(SELECT 1 FROM followers f WHERE f.follower_id = ? AND f.following_id = ps.author_id) THEN 6 ELSE 0 END) +
+                    (CASE WHEN EXISTS(SELECT 1 FROM category_follows cf WHERE cf.user_id = ? AND cf.category_id = ps.category_id) THEN 5 ELSE 0 END) +
+                    (CASE WHEN EXISTS(SELECT 1 FROM location_follows lf WHERE lf.user_id = ? AND lf.location_id = ps.location_id) THEN 5 ELSE 0 END) +
                     (CASE WHEN l.is_primary_coverage = 1 THEN 3 ELSE 0 END) +
                     (ps.likes_count * 0.5 + ps.comments_count * 0.8)
                 ) DESC, ps.created_at DESC"""
+                order_params.extend([viewer_id, viewer_id, viewer_id])
             else:
                 order_clause = "ps.is_breaking DESC, l.is_primary_coverage DESC, (ps.likes_count + ps.comments_count * 2) DESC, ps.created_at DESC"
 
         sql = f"{_BASE_POST_SELECT} WHERE {' AND '.join(where)} ORDER BY {order_clause} LIMIT ? OFFSET ?"
-        params.extend([limit + 1, offset])
+        params.extend([*order_params, limit + 1, offset])
         rows = conn.execute(sql, params).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]

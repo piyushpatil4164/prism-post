@@ -543,7 +543,7 @@ export async function renderPrismPulsePage(container, state) {
       <div class="card">
         <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Developing Live Stories</h3><a href="#stories" class="text-xs" style="color:var(--brand-blue)">View all</a></div>
         ${data.developing_stories.map((s) => `
-          <div class="rail-trend-item" onclick="location.hash='#stories/${esc(s.id)}'">
+          <div class="rail-trend-item" data-hash-nav="#stories/${esc(s.id)}">
             <strong class="text-sm">${esc(s.title)}</strong>
             <span class="text-xs text-muted">${esc(s.location_name)} &middot; ${s.updates_count} updates &middot; ${timeAgo(s.updated_at)}</span>
           </div>
@@ -553,7 +553,7 @@ export async function renderPrismPulsePage(container, state) {
       <div class="card">
         <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Important Civic Issues</h3><a href="#civic" class="text-xs" style="color:var(--brand-blue)">Open Civic Watch</a></div>
         ${data.civic_issues.map((ci) => `
-          <div class="rail-trend-item" onclick="location.hash='#civic/${esc(ci.id)}'">
+          <div class="rail-trend-item" data-hash-nav="#civic/${esc(ci.id)}">
             <strong class="text-sm">${esc(ci.title)}</strong>
             <span class="text-xs text-muted">${esc(ci.location_name)} &middot; ${esc(ci.status.replace("_", " "))} &middot; ${ci.support_count} supporters</span>
           </div>
@@ -565,7 +565,7 @@ export async function renderPrismPulsePage(container, state) {
       <div class="card">
         <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Upcoming Events</h3><a href="#events" class="text-xs" style="color:var(--brand-blue)">Calendar</a></div>
         ${data.upcoming_events.map((e) => `
-          <div class="rail-trend-item" onclick="location.hash='#events'">
+          <div class="rail-trend-item" data-hash-nav="#events">
             <strong class="text-sm">${esc(e.title)}</strong>
             <span class="text-xs text-muted">${esc(e.location_name)} &middot; ${new Date(e.starts_at).toLocaleString()}</span>
           </div>
@@ -744,7 +744,7 @@ export async function renderCivicWatchPage(container, state, issueIdParam = null
 
     <div id="cw-list">
       ${res.issues.map((ci) => `
-        <div class="card mb-3" style="cursor:pointer;" onclick="location.hash='#civic/${esc(ci.id)}'">
+        <div class="card mb-3" style="cursor:pointer;" data-hash-nav="#civic/${esc(ci.id)}">
           <div class="flex-between flex-wrap mb-1">
             <div class="flex gap-2">
               <span class="badge">${esc(ci.issue_type.replace("_", " "))}</span>
@@ -949,7 +949,7 @@ export async function renderGroupsPage(container, state, groupIdParam = null) {
     </div>
     <div class="grid-2">
       ${res.groups.map((g) => `
-        <div class="card" style="cursor:pointer;" onclick="location.hash='#groups/${esc(g.id)}'">
+        <div class="card" style="cursor:pointer;" data-hash-nav="#groups/${esc(g.id)}">
           <div class="flex-between mb-1">
             <strong>${esc(g.name)}</strong>
             <span class="badge">${esc(g.privacy)}</span>
