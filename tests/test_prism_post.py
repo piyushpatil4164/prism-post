@@ -32,7 +32,8 @@ from app.backup import (  # noqa: E402
 from app.config import Settings, settings  # noqa: E402
 from app.database import db_session, get_connection, init_db, run_db, shutdown_db  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.security import rate_limiter  # noqa: E402
+from starlette.requests import Request as StarletteRequest
+from app.security import get_client_ip, rate_limiter  # noqa: E402
 
 
 def _make_png_bytes(color=(37, 99, 235)) -> bytes:
@@ -1297,6 +1298,113 @@ class PrismPostEndToEndTests(unittest.TestCase):
                     self.assertIn("retry-after", tr_resp.headers)
             self.assertEqual(statuses[:8], [200] * 8)
             self.assertEqual(statuses[8], 429)
+        finally:
+            rate_limiter.reset()
+
+    def test_16_client_ip_spoofing_protection_and_rate_limit_identity(self):
+        def _fake_req(headers: dict[str, str], client_host: str | None = "100.64.0.1") -> StarletteRequest:
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/auth/login",
+                "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
+                "client": (client_host, 12345) if client_host is not None else None,
+            }
+            return StarletteRequest(scope)
+
+        # 1. Production runtime (Railway): trusts valid X-Real-IP (IPv4 & IPv6), rejects spoofed X-Forwarded-For
+        with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production"}):
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-real-ip": "203.0.113.10", "x-forwarded-for": "198.51.100.99"})),
+                "203.0.113.10",
+            )
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-real-ip": "2001:0db8:0000::1", "x-forwarded-for": "198.51.100.99"})),
+                "2001:db8::1",
+            )
+            # Missing X-Real-IP in production MUST NOT trust spoofed X-Forwarded-For
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-forwarded-for": "198.51.100.99"}, client_host="100.64.0.8")),
+                "100.64.0.8",
+            )
+            # TestClient peer ("testclient") without valid IP falls back to "unknown" in production
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-forwarded-for": "198.51.100.99"}, client_host="testclient")),
+                "unknown",
+            )
+
+            # Invalid IPv4/IPv6, empty, malformed, and oversized X-Real-IP headers are rejected safely
+            bad_values = [
+                "",
+                "   ",
+                "999.999.999.999",
+                "1.2.3",
+                "203.0.113.10:8080",
+                "2001:db8:::1",
+                "[2001:db8::1]",
+                "fe80::1%eth0",
+                "not-an-ip-spoof",
+                "203.0.113.10, 198.51.100.1",
+                "203.0.113.10" + " " * 100,
+                "a" * 512,
+            ]
+            for bad in bad_values:
+                resolved = get_client_ip(_fake_req({"x-real-ip": bad}, client_host="100.64.0.9"))
+                self.assertEqual(resolved, "100.64.0.9", f"Expected fallback for invalid header {bad!r}")
+
+        # 2. Local development / TestClient fallback without Railway/prod environment
+        self.assertEqual(get_client_ip(_fake_req({}, client_host="testclient")), "testclient")
+        self.assertEqual(get_client_ip(_fake_req({}, client_host=None)), "unknown")
+        self.assertEqual(get_client_ip(_fake_req({"x-real-ip": "invalid-local"}, client_host="testclient")), "testclient")
+        self.assertEqual(
+            get_client_ip(_fake_req({"x-forwarded-for": "not-an-ip"}, client_host="testclient")),
+            "testclient",
+        )
+        self.assertEqual(
+            get_client_ip(_fake_req({"x-forwarded-for": "198.51.100.10," * 60}, client_host="testclient")),
+            "testclient",
+        )
+
+        # 3. End-to-end production-mode rate limit consistency across auth, translate, translate_miss_anon, and write
+        rate_limiter.reset()
+        try:
+            with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production", "PRISM_BASE_URL": "https://prism.example"}):
+                self.client.post("/api/auth/logout")
+                # Spoofing different X-Forwarded-For values while holding X-Real-IP constant STILL hits 429 on auth
+                auth_statuses = []
+                for idx in range(16):
+                    r = self.client.post(
+                        "/api/auth/login",
+                        headers={"x-real-ip": "203.0.113.77", "x-forwarded-for": f"198.51.100.{idx + 1}"},
+                        json={"identifier": "nonexistent@example.com", "password": "WrongPassword123"},
+                    )
+                    auth_statuses.append(r.status_code)
+                self.assertIn(429, auth_statuses)
+
+                # Verify translation + write limiters key on the exact normalized X-Real-IP (not spoofed X-Forwarded-For)
+                rate_limiter.reset()
+                norm_v6 = "2001:db8::55"
+                r_tr = self.client.post(
+                    "/api/translate",
+                    headers={"x-real-ip": "2001:0db8::55", "x-forwarded-for": "198.51.100.200"},
+                    json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "en"},
+                )
+                self.assertEqual(r_tr.status_code, 200)
+                self.assertIn(f"translate:{norm_v6}", rate_limiter._hits)
+                self.assertIn(f"translate_miss_anon:{norm_v6}", rate_limiter._hits)
+                self.assertNotIn("translate:198.51.100.200", rate_limiter._hits)
+
+                # Write limiter (/api/posts) also keys on normalized X-Real-IP and never stores malformed header strings
+                r_wr = self.client.post(
+                    "/api/posts",
+                    headers={"x-real-ip": "spoofed_garbage_key", "x-forwarded-for": "198.51.100.201"},
+                    json={},
+                )
+                self.assertEqual(r_wr.status_code, 401)
+                self.assertIn("write:127.0.0.1", rate_limiter._hits)
+                for k in rate_limiter._hits.keys():
+                    self.assertNotIn("spoofed_garbage_key", k)
+                    self.assertNotIn("198.51.100.201", k)
         finally:
             rate_limiter.reset()
 
