@@ -6,7 +6,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.config import settings
-from app.database import db_session, new_id, rows_to_dicts
+from app.database import new_id, rows_to_dicts, run_db_async
 from app.security import get_current_user, require_user, utc_now_iso
 from app.utils import (
     VALID_VERIFICATION_STATUSES,
@@ -32,7 +32,8 @@ def _expand_location_ids(conn: Any, location_id: str) -> list[str]:
 async def list_locations(request: Request):
     q = request.query_params.get("q", "").strip()
     primary_only = request.query_params.get("primary_only") == "1"
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
         sql = """
@@ -57,7 +58,9 @@ async def list_locations(request: Request):
             d["is_primary_coverage"] = bool(d["is_primary_coverage"])
             d["is_following"] = bool(d["is_following"])
             locs.append(d)
-        return JSONResponse({"locations": locs})
+        return {"locations": locs}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def nearest_location(request: Request):
@@ -67,7 +70,7 @@ async def nearest_location(request: Request):
     except ValueError:
         raise HTTPException(status_code=400, detail="Valid lat and lng query parameters are required.")
 
-    with db_session() as conn:
+    def _work(conn):
         rows = conn.execute(
             "SELECT * FROM locations WHERE is_active = 1 AND latitude IS NOT NULL AND longitude IS NOT NULL"
         ).fetchall()
@@ -77,12 +80,15 @@ async def nearest_location(request: Request):
             d["distance_km"] = round(haversine_km(lat, lng, d["latitude"], d["longitude"]), 2)
             ranked.append(d)
         ranked.sort(key=lambda x: x["distance_km"])
-        return JSONResponse({"nearest": ranked[0] if ranked else None, "nearby_locations": ranked[:6]})
+        return {"nearest": ranked[0] if ranked else None, "nearby_locations": ranked[:6]}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def follow_location(request: Request):
     loc_id = request.path_params["location_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         if not conn.execute("SELECT 1 FROM locations WHERE id = ?", (loc_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Location not found.")
@@ -98,11 +104,13 @@ async def follow_location(request: Request):
                 (user["id"], loc_id),
             )
             following = False
-        return JSONResponse({"following": following, "location_id": loc_id})
+        return {"following": following, "location_id": loc_id}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def list_categories(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
         rows = conn.execute(
@@ -122,12 +130,15 @@ async def list_categories(request: Request):
             d["allow_anonymous"] = bool(d["allow_anonymous"])
             d["is_following"] = bool(d["is_following"])
             cats.append(d)
-        return JSONResponse({"categories": cats})
+        return {"categories": cats}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def follow_category(request: Request):
     cat_id = request.path_params["category_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (cat_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Category not found.")
@@ -143,7 +154,9 @@ async def follow_category(request: Request):
                 (user["id"], cat_id),
             )
             following = False
-        return JSONResponse({"following": following, "category_id": cat_id})
+        return {"following": following, "category_id": cat_id}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 _BASE_POST_SELECT = """
@@ -191,7 +204,7 @@ async def list_posts(request: Request):
     limit = parse_int_query(qp.get("limit"), "limit", 20, 1, 50)
     offset = parse_int_query(qp.get("offset"), "offset", 0, 0, 100000)
 
-    with db_session() as conn:
+    def _work(conn):
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
 
@@ -288,7 +301,7 @@ async def list_posts(request: Request):
         order_clause = "ps.is_breaking DESC, ps.created_at DESC"
         if feed == "following":
             if not viewer_id:
-                return JSONResponse({"posts": [], "has_more": False, "total": 0})
+                return {"posts": [], "has_more": False, "total": 0}
             where.append(
                 """(ps.is_anonymous = 0 AND EXISTS(SELECT 1 FROM followers f WHERE f.follower_id = ? AND f.following_id = ps.author_id))"""
             )
@@ -296,7 +309,7 @@ async def list_posts(request: Request):
             order_clause = "ps.created_at DESC"
         elif feed == "my_locations":
             if not viewer_id:
-                return JSONResponse({"posts": [], "has_more": False, "total": 0})
+                return {"posts": [], "has_more": False, "total": 0}
             where.append(
                 """EXISTS(SELECT 1 FROM location_follows lf WHERE lf.user_id = ? AND (lf.location_id = ps.location_id OR lf.location_id = l.parent_id))"""
             )
@@ -367,12 +380,15 @@ async def list_posts(request: Request):
         rows = conn.execute(sql, [*params, *order_params, limit + 1, offset]).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
-        return JSONResponse({"posts": enrich_posts(conn, rows, viewer), "has_more": has_more, "total": total})
+        return {"posts": enrich_posts(conn, rows, viewer), "has_more": has_more, "total": total}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def explore_overview(request: Request):
     selected_loc = request.query_params.get("location_id", "loc-mumbai")
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
 
         def fetch_posts(extra_where: str, order_by: str, params: tuple = (), lim: int = 8):
@@ -479,23 +495,23 @@ async def explore_overview(request: Request):
             4,
         )
 
-        return JSONResponse(
-            {
-                "trending_posts": trending_posts,
-                "popular_videos": popular_videos,
-                "popular_photos": popular_photos,
-                "recent_posts": recent_posts,
-                "trending_hashtags": trending_hashtags,
-                "trending_categories": trending_categories,
-                "trending_locations": trending_locations,
-                "spotlights": {
-                    "mumbai": mumbai_posts,
-                    "palghar": palghar_posts,
-                    "vasai_virar": vasai_virar_posts,
-                    "nearby": nearby_posts,
-                },
-            }
-        )
+        return {
+            "trending_posts": trending_posts,
+            "popular_videos": popular_videos,
+            "popular_photos": popular_photos,
+            "recent_posts": recent_posts,
+            "trending_hashtags": trending_hashtags,
+            "trending_categories": trending_categories,
+            "trending_locations": trending_locations,
+            "spotlights": {
+                "mumbai": mumbai_posts,
+                "palghar": palghar_posts,
+                "vasai_virar": vasai_virar_posts,
+                "nearby": nearby_posts,
+            },
+        }
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def create_post(request: Request):
@@ -533,7 +549,7 @@ async def create_post(request: Request):
     if len(files) > settings.MAX_MEDIA_PER_POST:
         raise HTTPException(status_code=400, detail=f"Maximum {settings.MAX_MEDIA_PER_POST} media files per post.")
 
-    with db_session() as conn:
+    def _validate(conn):
         user = require_user(conn, request)
         cat = conn.execute("SELECT * FROM categories WHERE id = ? AND is_active = 1", (category_id,)).fetchone()
         if not cat:
@@ -546,11 +562,18 @@ async def create_post(request: Request):
         loc = conn.execute("SELECT * FROM locations WHERE id = ? AND is_active = 1", (location_id,)).fetchone()
         if not loc:
             raise HTTPException(status_code=400, detail="Please select a valid event location.")
+        return user, dict(cat), dict(loc)
 
-        uploaded_items = []
-        for f in files:
-            uploaded_items.append(await save_uploaded_media(f))
+    user, cat, loc = await run_db_async(_validate)
 
+    uploaded_items = []
+    for f in files:
+        uploaded_items.append(await save_uploaded_media(f))
+
+    extra_tags = str(form.get("hashtags", ""))
+    tags = extract_hashtags(f"{caption} {description} {extra_tags}")
+
+    def _insert(conn):
         post_id = new_id()
         now = utc_now_iso()
         final_label = location_label or loc["name"]
@@ -580,17 +603,22 @@ async def create_post(request: Request):
                 ),
             )
 
-        extra_tags = str(form.get("hashtags", ""))
-        tags = extract_hashtags(f"{caption} {description} {extra_tags}")
         for tag in tags:
             conn.execute("INSERT OR IGNORE INTO hashtags (id, tag) VALUES (?, ?)", (new_id(), tag))
             hrow = conn.execute("SELECT id FROM hashtags WHERE tag = ?", (tag,)).fetchone()
             conn.execute("INSERT OR IGNORE INTO post_hashtags (post_id, hashtag_id) VALUES (?, ?)", (post_id, hrow["id"]))
 
-        # Notify location & category followers (excluding author)
+        # Notify location & category followers (excluding author, filtering preferences in batch JOIN)
         if visibility == "public":
             loc_followers = conn.execute(
-                "SELECT user_id FROM location_follows WHERE location_id = ? AND user_id <> ? LIMIT 100",
+                """
+                SELECT lf.user_id
+                FROM location_follows lf
+                LEFT JOIN user_preferences up ON up.user_id = lf.user_id
+                WHERE lf.location_id = ? AND lf.user_id <> ?
+                  AND COALESCE(up.notify_location_updates, 1) = 1
+                LIMIT 100
+                """,
                 (location_id, user["id"]),
             ).fetchall()
             for lf in loc_followers:
@@ -603,10 +631,18 @@ async def create_post(request: Request):
                     actor_id=None if is_anonymous else user["id"],
                     post_id=post_id,
                     link_url=f"#post/{post_id}",
+                    skip_pref_check=True,
                 )
 
             cat_followers = conn.execute(
-                "SELECT user_id FROM category_follows WHERE category_id = ? AND user_id <> ? LIMIT 100",
+                """
+                SELECT cf.user_id
+                FROM category_follows cf
+                LEFT JOIN user_preferences up ON up.user_id = cf.user_id
+                WHERE cf.category_id = ? AND cf.user_id <> ?
+                  AND COALESCE(up.notify_category_updates, 1) = 1
+                LIMIT 100
+                """,
                 (category_id, user["id"]),
             ).fetchall()
             for cf in cat_followers:
@@ -619,15 +655,19 @@ async def create_post(request: Request):
                     actor_id=None if is_anonymous else user["id"],
                     post_id=post_id,
                     link_url=f"#post/{post_id}",
+                    skip_pref_check=True,
                 )
 
         row = conn.execute(f"{_BASE_POST_SELECT} WHERE ps.id = ?", (post_id,)).fetchone()
-        return JSONResponse({"post": enrich_posts(conn, [row], user)[0]}, status_code=201)
+        return {"post": enrich_posts(conn, [row], user)[0]}
+
+    return JSONResponse(await run_db_async(_insert), status_code=201)
 
 
 async def get_post(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
         row = conn.execute(f"{_BASE_POST_SELECT} WHERE ps.id = ? AND ps.visibility <> 'removed'", (post_id,)).fetchone()
         if not row:
@@ -642,13 +682,16 @@ async def get_post(request: Request):
                 ).fetchone()
                 if not is_fol:
                     raise HTTPException(status_code=403, detail="Only followers can view this post.")
-        return JSONResponse({"post": enrich_posts(conn, [row], viewer)[0]})
+        return {"post": enrich_posts(conn, [row], viewer)[0]}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def update_post(request: Request):
     post_id = request.path_params["post_id"]
     body = await request.json()
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         existing = conn.execute("SELECT * FROM posts WHERE id = ? AND visibility <> 'removed'", (post_id,)).fetchone()
         if not existing:
@@ -686,12 +729,15 @@ async def update_post(request: Request):
             conn.execute("INSERT OR IGNORE INTO post_hashtags (post_id, hashtag_id) VALUES (?, ?)", (post_id, hrow["id"]))
 
         row = conn.execute(f"{_BASE_POST_SELECT} WHERE ps.id = ?", (post_id,)).fetchone()
-        return JSONResponse({"post": enrich_posts(conn, [row], user)[0]})
+        return {"post": enrich_posts(conn, [row], user)[0]}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def delete_post(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         existing = conn.execute("SELECT * FROM posts WHERE id = ?", (post_id,)).fetchone()
         if not existing:
@@ -699,12 +745,15 @@ async def delete_post(request: Request):
         if existing["author_id"] != user["id"] and user["role"] not in {"moderator", "admin"}:
             raise HTTPException(status_code=403, detail="You do not have permission to delete this post.")
         conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
-        return JSONResponse({"deleted": True, "post_id": post_id})
+        return {"deleted": True, "post_id": post_id}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def toggle_like(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         post = conn.execute("SELECT id, author_id, caption FROM posts WHERE id = ? AND visibility <> 'removed'", (post_id,)).fetchone()
         if not post:
@@ -729,12 +778,15 @@ async def toggle_like(request: Request):
 
         cnt = conn.execute("SELECT COUNT(*) AS c FROM likes WHERE post_id = ?", (post_id,)).fetchone()["c"]
         conn.execute("UPDATE posts SET likes_count = ? WHERE id = ?", (cnt, post_id))
-        return JSONResponse({"liked": liked, "likes_count": cnt})
+        return {"liked": liked, "likes_count": cnt}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def toggle_save(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         if not conn.execute("SELECT 1 FROM posts WHERE id = ? AND visibility <> 'removed'", (post_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Post not found.")
@@ -744,23 +796,29 @@ async def toggle_save(request: Request):
         else:
             conn.execute("DELETE FROM saved_posts WHERE user_id = ? AND post_id = ?", (user["id"], post_id))
             saved = False
-        return JSONResponse({"saved": saved})
+        return {"saved": saved}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def share_post(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         post = conn.execute("SELECT id, shares_count FROM posts WHERE id = ? AND visibility <> 'removed'", (post_id,)).fetchone()
         if not post:
             raise HTTPException(status_code=404, detail="Post not found.")
         conn.execute("UPDATE posts SET shares_count = shares_count + 1 WHERE id = ?", (post_id,))
         new_cnt = conn.execute("SELECT shares_count FROM posts WHERE id = ?", (post_id,)).fetchone()["shares_count"]
-        return JSONResponse({"shares_count": new_cnt, "share_url": f"{settings.BASE_URL}/#post/{post_id}"})
+        return {"shares_count": new_cnt, "share_url": f"{settings.BASE_URL}/#post/{post_id}"}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def list_comments(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         rows = conn.execute(
             """
             SELECT cm.*, u.username AS author_username, pr.display_name AS author_display_name,
@@ -786,7 +844,9 @@ async def list_comments(request: Request):
                 by_id[pid]["replies"].append(d)
             else:
                 comments.append(d)
-        return JSONResponse({"comments": comments})
+        return {"comments": comments}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def create_comment(request: Request):
@@ -797,7 +857,7 @@ async def create_comment(request: Request):
     if not text or len(text) > 1000:
         raise HTTPException(status_code=400, detail="Comment must be 1-1000 characters.")
 
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         post = conn.execute("SELECT id, author_id, caption FROM posts WHERE id = ? AND visibility <> 'removed'", (post_id,)).fetchone()
         if not post:
@@ -857,12 +917,15 @@ async def create_comment(request: Request):
         ).fetchone()
         out = dict(row)
         out["replies"] = []
-        return JSONResponse({"comment": out, "comments_count": cnt}, status_code=201)
+        return {"comment": out, "comments_count": cnt}
+
+    return JSONResponse(await run_db_async(_work), status_code=201)
 
 
 async def delete_comment(request: Request):
     comment_id = request.path_params["comment_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         cm = conn.execute("SELECT * FROM comments WHERE id = ? AND is_deleted = 0", (comment_id,)).fetchone()
         if not cm:
@@ -872,13 +935,15 @@ async def delete_comment(request: Request):
         conn.execute("UPDATE comments SET is_deleted = 1 WHERE id = ? OR parent_comment_id = ?", (comment_id, comment_id))
         cnt = conn.execute("SELECT COUNT(*) AS c FROM comments WHERE post_id = ? AND is_deleted = 0", (cm["post_id"],)).fetchone()["c"]
         conn.execute("UPDATE posts SET comments_count = ? WHERE id = ?", (cnt, cm["post_id"]))
-        return JSONResponse({"deleted": True, "comments_count": cnt})
+        return {"deleted": True, "comments_count": cnt}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def post_evidence(request: Request):
     post_id = request.path_params["post_id"]
-    with db_session() as conn:
-        if request.method == "GET":
+    if request.method == "GET":
+        def _get_work(conn):
             rows = conn.execute(
                 """
                 SELECT vr.*, u.username AS submitter_username, pr.display_name AS submitter_display_name
@@ -890,37 +955,47 @@ async def post_evidence(request: Request):
                 """,
                 (post_id,),
             ).fetchall()
-            return JSONResponse({"evidence": rows_to_dicts(rows)})
+            return {"evidence": rows_to_dicts(rows)}
 
+        return JSONResponse(await run_db_async(_get_work))
+
+    await run_db_async(lambda conn: require_user(conn, request))
+    ct = (request.headers.get("content-type") or "").lower()
+    media_file = None
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        evidence_text = str(form.get("evidence_text", "")).strip()
+        evidence_url = str(form.get("evidence_url", "")).strip()
+        record_type = str(form.get("record_type", "evidence")).strip()
+        media_file = form.get("media")
+    else:
+        body = await request.json()
+        evidence_text = str(body.get("evidence_text", "")).strip()
+        evidence_url = str(body.get("evidence_url", "")).strip()
+        record_type = str(body.get("record_type", "evidence")).strip()
+
+    if record_type not in {"evidence", "correction"}:
+        record_type = "evidence"
+    if not evidence_text or len(evidence_text) > 1500:
+        raise HTTPException(status_code=400, detail="Supporting evidence or correction description (1-1500 chars) is required.")
+    if evidence_url and not (evidence_url.startswith("https://") or evidence_url.startswith("http://")):
+        raise HTTPException(status_code=400, detail="Evidence URL must start with http:// or https://.")
+
+    await run_db_async(
+        lambda conn: None if conn.execute("SELECT 1 FROM posts WHERE id = ?", (post_id,)).fetchone() else (_ for _ in ()).throw(HTTPException(status_code=404, detail="Post not found."))
+    )
+
+    media_url = ""
+    media_type = ""
+    if media_file and hasattr(media_file, "filename") and media_file.filename:
+        saved = await save_uploaded_media(media_file)
+        media_url = saved["url"]
+        media_type = saved["media_type"]
+
+    def _insert_ev(conn):
         user = require_user(conn, request)
-        ct = (request.headers.get("content-type") or "").lower()
-        media_url = ""
-        media_type = ""
-        if "multipart/form-data" in ct:
-            form = await request.form()
-            evidence_text = str(form.get("evidence_text", "")).strip()
-            evidence_url = str(form.get("evidence_url", "")).strip()
-            record_type = str(form.get("record_type", "evidence")).strip()
-            media_file = form.get("media")
-            if media_file and hasattr(media_file, "filename") and media_file.filename:
-                saved = await save_uploaded_media(media_file)
-                media_url = saved["url"]
-                media_type = saved["media_type"]
-        else:
-            body = await request.json()
-            evidence_text = str(body.get("evidence_text", "")).strip()
-            evidence_url = str(body.get("evidence_url", "")).strip()
-            record_type = str(body.get("record_type", "evidence")).strip()
-
-        if record_type not in {"evidence", "correction"}:
-            record_type = "evidence"
-        if not evidence_text or len(evidence_text) > 1500:
-            raise HTTPException(status_code=400, detail="Supporting evidence or correction description (1-1500 chars) is required.")
-        if evidence_url and not (evidence_url.startswith("https://") or evidence_url.startswith("http://")):
-            raise HTTPException(status_code=400, detail="Evidence URL must start with http:// or https://.")
         if not conn.execute("SELECT 1 FROM posts WHERE id = ?", (post_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Post not found.")
-
         eid = new_id()
         conn.execute(
             """
@@ -934,11 +1009,13 @@ async def post_evidence(request: Request):
                 "UPDATE posts SET verification_status = 'under_review', updated_at = ? WHERE id = ? AND verification_status = 'community_submitted'",
                 (utc_now_iso(), post_id),
             )
-        return JSONResponse({"id": eid, "submitted": True, "record_type": record_type, "media_url": media_url}, status_code=201)
+        return {"id": eid, "submitted": True, "record_type": record_type, "media_url": media_url}
+
+    return JSONResponse(await run_db_async(_insert_ev), status_code=201)
 
 
 async def my_followed_locations(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         rows = conn.execute(
             """
@@ -952,7 +1029,9 @@ async def my_followed_locations(request: Request):
             """,
             (user["id"],),
         ).fetchall()
-        return JSONResponse({"locations": rows_to_dicts(rows)})
+        return {"locations": rows_to_dicts(rows)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def map_posts(request: Request):
@@ -967,7 +1046,8 @@ async def map_posts(request: Request):
     hours = qp.get("hours", "").strip()
     if hours and hours not in {"6", "24", "72", "168"}:
         raise HTTPException(status_code=400, detail="Invalid hours filter. Use 6, 24, 72, or 168.")
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
         where = ["u.is_banned = 0", "u.is_suspended = 0", "ps.visibility = 'public'"]
         params: list[Any] = []
@@ -999,7 +1079,9 @@ async def map_posts(request: Request):
             f"{_BASE_POST_SELECT} WHERE {' AND '.join(where)} ORDER BY ps.is_breaking DESC, ps.created_at DESC LIMIT 80",
             params,
         ).fetchall()
-        return JSONResponse({"posts": enrich_posts(conn, rows, viewer)})
+        return {"posts": enrich_posts(conn, rows, viewer)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 post_routes = [

@@ -1,13 +1,25 @@
-import sqlite3
-import uuid
 import hashlib
+import logging
 import os
 import secrets
+import sqlite3
+import threading
+import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, TypeVar
+
+import anyio
 
 from app.config import settings
+
+logger = logging.getLogger("prism_post.db")
+T = TypeVar("T")
+
+_wal_lock = threading.Lock()
+_wal_initialized_paths: set[str] = set()
+_BUSY_TIMEOUT_MS = 15000
 
 
 def new_id() -> str:
@@ -37,13 +49,30 @@ def verify_password(password: str, stored_hash: str | None) -> bool:
         return False
 
 
+def reset_wal_cache() -> None:
+    """Clear cached WAL initialization state (useful when swapping/restoring DB files)."""
+    with _wal_lock:
+        _wal_initialized_paths.clear()
+
+
+def _ensure_wal_mode(conn: sqlite3.Connection, resolved_path: str) -> None:
+    with _wal_lock:
+        if resolved_path in _wal_initialized_paths:
+            return
+        conn.execute("PRAGMA journal_mode = WAL;")
+        _wal_initialized_paths.add(resolved_path)
+
+
 def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
-    path = db_path or settings.DB_PATH
+    path = (db_path or settings.DB_PATH).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=15.0)
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=_BUSY_TIMEOUT_MS / 1000.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute(f"PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS};")
+    conn.execute("PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA temp_store = MEMORY;")
+    _ensure_wal_mode(conn, str(path))
     return conn
 
 
@@ -53,11 +82,82 @@ def db_session(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
         conn.commit()
-    except Exception:
-        conn.rollback()
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            logger.exception("Failed to rollback SQLite transaction cleanly")
+        if isinstance(exc, sqlite3.Error):
+            logger.warning("SQLite error during session: %s", exc)
         raise
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except sqlite3.Error:
+            logger.exception("Failed to close SQLite connection cleanly")
+
+
+def run_db(
+    fn: Callable[..., T],
+    *args: Any,
+    db_path: Path | None = None,
+    retries: int = 3,
+    **kwargs: Any,
+) -> T:
+    """Execute a synchronous DB unit-of-work with rollback & transient lock retry."""
+    last_exc: sqlite3.OperationalError | None = None
+    for attempt in range(max(1, retries + 1)):
+        try:
+            with db_session(db_path) as conn:
+                return fn(conn, *args, **kwargs)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < retries:
+                last_exc = exc
+                delay = 0.04 * (attempt + 1)
+                logger.warning("SQLite busy/locked on attempt %d; retrying in %.2fs", attempt + 1, delay)
+                time.sleep(delay)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("run_db reached unreachable state")
+
+
+async def run_db_async(
+    fn: Callable[..., T],
+    *args: Any,
+    db_path: Path | None = None,
+    retries: int = 3,
+    **kwargs: Any,
+) -> T:
+    """Offload a synchronous DB session onto AnyIO's worker threadpool."""
+    def _runner() -> T:
+        return run_db(fn, *args, db_path=db_path, retries=retries, **kwargs)
+
+    return await anyio.to_thread.run_sync(_runner)
+
+
+def shutdown_db(db_path: Path | None = None) -> None:
+    """Optimize query planner stats and passively checkpoint WAL on graceful shutdown."""
+    path = (db_path or settings.DB_PATH).resolve()
+    if not path.exists():
+        return
+    conn = None
+    try:
+        conn = get_connection(path)
+        conn.execute("PRAGMA optimize;")
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+        conn.commit()
+    except sqlite3.Error as exc:
+        logger.warning("Graceful DB shutdown checkpoint warning: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        reset_wal_cache()
 
 
 def rows_to_dicts(rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
@@ -269,6 +369,18 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
             conn.execute("PRAGMA foreign_keys = ON;")
 
         conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('003_stage0_search_events')")
+
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version = '004_stage0_db_indexes'").fetchone():
+        conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_posts_visibility_created ON posts(visibility, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_messages_conv_unread ON messages(conversation_id, is_read, sender_id);
+            CREATE INDEX IF NOT EXISTS idx_location_follows_loc ON location_follows(location_id, user_id);
+            CREATE INDEX IF NOT EXISTS idx_category_follows_cat ON category_follows(category_id, user_id);
+            CREATE INDEX IF NOT EXISTS idx_reports_target ON reports(target_type, target_id);
+            """
+        )
+        conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('004_stage0_db_indexes')")
 
     # Default platform configuration
     defaults = [

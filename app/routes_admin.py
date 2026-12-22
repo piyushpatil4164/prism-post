@@ -1,12 +1,14 @@
 import json
 import re
 
+import anyio
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from app.database import db_session, new_id, rows_to_dicts
+from app.backup import create_backup, list_backups
+from app.database import db_session, new_id, rows_to_dicts, run_db_async
 from app.security import require_role, utc_now_iso
 from app.utils import create_notification, enrich_posts, recompute_reputation
 
@@ -670,6 +672,21 @@ async def admin_platform_settings(request: Request):
         return JSONResponse({"settings": {r["key"]: r["value"] for r in rows}})
 
 
+async def admin_list_backups(request: Request):
+    await run_db_async(lambda conn: require_role(conn, request, {"admin"}))
+    backups = await anyio.to_thread.run_sync(list_backups)
+    return JSONResponse({"backups": backups})
+
+
+async def admin_create_backup(request: Request):
+    actor = await run_db_async(lambda conn: require_role(conn, request, {"admin"}))
+    info = await anyio.to_thread.run_sync(create_backup)
+    await run_db_async(
+        lambda conn: _log_mod_action(conn, actor["id"], "system", "database", "create_backup", info["filename"])
+    )
+    return JSONResponse(info, status_code=201)
+
+
 admin_routes = [
     Route("/api/admin/overview", admin_overview, methods=["GET"]),
     Route("/api/admin/users", admin_list_users, methods=["GET"]),
@@ -691,6 +708,8 @@ admin_routes = [
     Route("/api/admin/events/{event_id}/moderate", admin_moderate_event, methods=["POST"]),
     Route("/api/admin/ecosystem/{kind}/{item_id}", admin_moderate_ecosystem_item, methods=["POST"]),
     Route("/api/admin/settings", admin_platform_settings, methods=["GET", "PUT"]),
+    Route("/api/admin/backups", admin_list_backups, methods=["GET"]),
+    Route("/api/admin/backup", admin_create_backup, methods=["POST"]),
     Route("/api/admin/locations", admin_manage_locations, methods=["POST"]),
     Route("/api/admin/locations/{location_id}", admin_manage_locations, methods=["PUT"]),
     Route("/api/admin/categories", admin_manage_categories, methods=["POST"]),

@@ -8,6 +8,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+import anyio
 from PIL import Image, ImageOps
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException
@@ -216,8 +217,60 @@ def _detect_video_signature(head: bytes, content_type: str) -> tuple[bool, str]:
     return False, ""
 
 
+def _save_image_sync(raw_bytes: bytes, content_type: str, file_id: str) -> dict[str, Any]:
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.verify()
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img = ImageOps.exif_transpose(img)
+        fmt = (img.format or "PNG").upper()
+        ext = ".jpg" if fmt == "JPEG" else f".{fmt.lower()}"
+        if fmt not in {"JPEG", "PNG", "WEBP", "GIF"}:
+            raise HTTPException(status_code=400, detail="Unsupported image format.")
+        width, height = img.size
+        out_name = f"{file_id}{ext}"
+        out_path = settings.UPLOADS_DIR / out_name
+        if fmt == "GIF":
+            out_path.write_bytes(raw_bytes)
+        else:
+            # Strip EXIF metadata (including GPS coordinates) for user privacy
+            clean_img = img.convert("RGB") if fmt == "JPEG" else img
+            save_kwargs = {"optimize": True}
+            if fmt == "JPEG":
+                save_kwargs["quality"] = 88
+            clean_img.save(out_path, format=fmt, **save_kwargs)
+        final_size = out_path.stat().st_size
+
+    return {
+        "media_type": "image",
+        "file_path": f"uploads/{out_name}",
+        "url": f"/uploads/{out_name}",
+        "thumbnail_url": f"/uploads/{out_name}",
+        "mime_type": content_type,
+        "file_size": final_size,
+        "width": width,
+        "height": height,
+    }
+
+
+def _save_avatar_sync(raw_bytes: bytes) -> str:
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img.verify()
+    with Image.open(io.BytesIO(raw_bytes)) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        img.thumbnail((512, 512))
+        settings.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        out_name = f"avatar_{new_id()}.jpg"
+        out_path = settings.UPLOADS_DIR / out_name
+        img.save(out_path, format="JPEG", quality=88, optimize=True)
+        return f"/uploads/{out_name}"
+
+
 async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
-    raw_bytes = await upload.read()
+    try:
+        raw_bytes = await upload.read()
+    finally:
+        await upload.close()
+
     size = len(raw_bytes)
     if size == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -230,42 +283,11 @@ async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
         if size > settings.MAX_IMAGE_BYTES:
             raise HTTPException(status_code=400, detail="Image exceeds the 10 MB limit.")
         try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                img.verify()
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                img = ImageOps.exif_transpose(img)
-                fmt = (img.format or "PNG").upper()
-                ext = ".jpg" if fmt == "JPEG" else f".{fmt.lower()}"
-                if fmt not in {"JPEG", "PNG", "WEBP", "GIF"}:
-                    raise HTTPException(status_code=400, detail="Unsupported image format.")
-                width, height = img.size
-                out_name = f"{file_id}{ext}"
-                out_path = settings.UPLOADS_DIR / out_name
-                if fmt == "GIF":
-                    out_path.write_bytes(raw_bytes)
-                else:
-                    # Strip EXIF metadata (including GPS coordinates) for user privacy
-                    clean_img = img.convert("RGB") if fmt == "JPEG" else img
-                    save_kwargs = {"optimize": True}
-                    if fmt == "JPEG":
-                        save_kwargs["quality"] = 88
-                    clean_img.save(out_path, format=fmt, **save_kwargs)
-                final_size = out_path.stat().st_size
+            return await anyio.to_thread.run_sync(_save_image_sync, raw_bytes, content_type, file_id)
         except HTTPException:
             raise
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid or corrupted image file.")
-
-        return {
-            "media_type": "image",
-            "file_path": f"uploads/{out_name}",
-            "url": f"/uploads/{out_name}",
-            "thumbnail_url": f"/uploads/{out_name}",
-            "mime_type": content_type,
-            "file_size": final_size,
-            "width": width,
-            "height": height,
-        }
 
     if content_type in settings.ALLOWED_VIDEO_MIMES:
         if size > settings.MAX_VIDEO_BYTES:
@@ -275,7 +297,7 @@ async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="Invalid video file signature. Allowed: MP4, WebM, MOV.")
         out_name = f"{file_id}{ext}"
         out_path = settings.UPLOADS_DIR / out_name
-        out_path.write_bytes(raw_bytes)
+        await anyio.to_thread.run_sync(out_path.write_bytes, raw_bytes)
         return {
             "media_type": "video",
             "file_path": f"uploads/{out_name}",
@@ -294,20 +316,14 @@ async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
 
 
 async def save_avatar_image(upload: UploadFile) -> str:
-    raw_bytes = await upload.read()
+    try:
+        raw_bytes = await upload.read()
+    finally:
+        await upload.close()
     if len(raw_bytes) == 0 or len(raw_bytes) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Avatar image must be non-empty and under 5 MB.")
     try:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            img.verify()
-        with Image.open(io.BytesIO(raw_bytes)) as img:
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            img.thumbnail((512, 512))
-            settings.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-            out_name = f"avatar_{new_id()}.jpg"
-            out_path = settings.UPLOADS_DIR / out_name
-            img.save(out_path, format="JPEG", quality=88, optimize=True)
-            return f"/uploads/{out_name}"
+        return await anyio.to_thread.run_sync(_save_avatar_sync, raw_bytes)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid profile image.")
 
@@ -321,6 +337,7 @@ def create_notification(
     actor_id: str | None = None,
     post_id: str | None = None,
     link_url: str = "",
+    skip_pref_check: bool = False,
 ) -> None:
     if actor_id and actor_id == user_id:
         return
@@ -339,7 +356,7 @@ def create_notification(
         "poll_activity": "notify_poll_activity",
         "event_reminder": "notify_events",
     }
-    pref_col = pref_col_map.get(notif_type)
+    pref_col = None if skip_pref_check else pref_col_map.get(notif_type)
     if pref_col:
         row = conn.execute(f"SELECT {pref_col} AS enabled FROM user_preferences WHERE user_id = ?", (user_id,)).fetchone()
         if row and not row["enabled"]:
@@ -498,8 +515,8 @@ def enrich_posts(
     return result
 
 
-def recompute_reputation(conn: Any, user_id: str) -> dict[str, Any]:
-    """Recompute transparent contributor reputation from verified reports, accepted evidence, and corrections (never likes/followers)."""
+def recompute_reputation(conn: Any, user_id: str, persist: bool = True) -> dict[str, Any]:
+    """Compute transparent contributor reputation from verified reports, accepted evidence, and corrections (never likes/followers)."""
     verified_posts = conn.execute(
         "SELECT COUNT(*) AS c FROM posts WHERE author_id = ? AND verification_status = 'verified' AND visibility <> 'removed'",
         (user_id,),
@@ -518,20 +535,21 @@ def recompute_reputation(conn: Any, user_id: str) -> dict[str, Any]:
     ).fetchone()["c"]
 
     score = verified_posts * 25 + accepted_ev * 15 + accepted_corr * 20 + min(comments, 50) * 2
-    conn.execute(
-        """
-        INSERT INTO reporter_reputation (user_id, score, verified_posts_count, accepted_evidence_count, accepted_corrections_count, constructive_comments_count)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-            score = excluded.score,
-            verified_posts_count = excluded.verified_posts_count,
-            accepted_evidence_count = excluded.accepted_evidence_count,
-            accepted_corrections_count = excluded.accepted_corrections_count,
-            constructive_comments_count = excluded.constructive_comments_count,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        """,
-        (user_id, score, verified_posts, accepted_ev, accepted_corr, comments),
-    )
+    if persist:
+        conn.execute(
+            """
+            INSERT INTO reporter_reputation (user_id, score, verified_posts_count, accepted_evidence_count, accepted_corrections_count, constructive_comments_count)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                score = excluded.score,
+                verified_posts_count = excluded.verified_posts_count,
+                accepted_evidence_count = excluded.accepted_evidence_count,
+                accepted_corrections_count = excluded.accepted_corrections_count,
+                constructive_comments_count = excluded.constructive_comments_count,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+            """,
+            (user_id, score, verified_posts, accepted_ev, accepted_corr, comments),
+        )
     return {
         "score": score,
         "verified_posts_count": verified_posts,

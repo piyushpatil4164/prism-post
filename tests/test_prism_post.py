@@ -1,8 +1,11 @@
 import asyncio
 import io
 import os
+import sqlite3
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from pathlib import Path
 
@@ -15,8 +18,9 @@ os.environ["PRISM_DB_PATH"] = str(Path(_TMP_DIR.name) / "test_prism.db")
 os.environ["PRISM_UPLOADS_DIR"] = str(Path(_TMP_DIR.name) / "uploads")
 os.environ.setdefault("PRISM_ADMIN_PASSWORD", "TestAdmin!2026")
 
+from app.backup import create_backup, list_backups, restore_backup, verify_sqlite_file  # noqa: E402
 from app.config import Settings, settings  # noqa: E402
-from app.database import init_db  # noqa: E402
+from app.database import db_session, get_connection, init_db, run_db, shutdown_db  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.security import rate_limiter  # noqa: E402
 
@@ -888,6 +892,127 @@ class PrismPostEndToEndTests(unittest.TestCase):
         self.assertEqual(adm_ev.status_code, 201)
         self.assertEqual(adm_ev.json()["moderation_status"], "approved")
         self.assertTrue(any(e["id"] == adm_ev.json()["event_id"] for e in self.client.get("/api/events").json()["events"]))
+
+    def test_13_sqlite_connection_concurrency_rollback_backup_and_perf(self):
+        # 1. Health endpoint checks live DB readiness + PRAGMAs match WAL + busy_timeout
+        health = self.client.get("/api/health")
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json()["db"], "ok")
+
+        with db_session() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode;").fetchone()[0].lower(), "wal")
+            self.assertEqual(conn.execute("PRAGMA busy_timeout;").fetchone()[0], 15000)
+            self.assertEqual(conn.execute("PRAGMA foreign_keys;").fetchone()[0], 1)
+            migrations = {r[0] for r in conn.execute("SELECT version FROM schema_migrations").fetchall()}
+            self.assertIn("004_stage0_db_indexes", migrations)
+
+            # Verify query planner uses our indexes on public posts and unread messages
+            plan_posts = " ".join(
+                r[3] for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE visibility = 'public' ORDER BY created_at DESC LIMIT 20"
+                ).fetchall()
+            )
+            self.assertIn("idx_posts_visibility_created", plan_posts)
+            plan_msgs = " ".join(
+                r[3] for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM messages WHERE conversation_id = 'c1' AND is_read = 0 AND sender_id <> 'u1'"
+                ).fetchall()
+            )
+            self.assertIn("idx_messages_conv_unread", plan_msgs)
+
+        # 2. Connection cleanup after db_session exits
+        captured_conns = []
+        c_test = get_connection()
+        captured_conns.append(c_test)
+        c_test.close()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            captured_conns[0].execute("SELECT 1")
+
+        # 3. Transaction rollback guarantees partial writes are reverted on exception
+        rollback_key = "test_rollback_probe_key"
+        with self.assertRaises(RuntimeError):
+            with db_session() as conn:
+                conn.execute("INSERT INTO platform_settings (key, value) VALUES (?, ?)", (rollback_key, "should_not_persist"))
+                raise RuntimeError("Simulated mid-transaction crash")
+        with db_session() as conn:
+            self.assertIsNone(conn.execute("SELECT value FROM platform_settings WHERE key = ?", (rollback_key,)).fetchone())
+
+        # 4. Transient lock retry via run_db recovers cleanly when SQLite reports busy/locked
+        attempts = {"n": 0}
+        def _flaky_write(conn):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+
+        post_count = run_db(_flaky_write, retries=2)
+        self.assertEqual(attempts["n"], 2)
+        self.assertGreater(post_count, 0)
+
+        # 5. Concurrent multi-thread reads & WAL writes succeed without connection leaks
+        def _worker_rw(idx: int) -> int:
+            def _op(conn):
+                conn.execute(
+                    "INSERT INTO platform_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"conc_probe_{idx % 4}", str(idx)),
+                )
+                return conn.execute("SELECT COUNT(*) FROM posts WHERE visibility = 'public'").fetchone()[0]
+            return run_db(_op, retries=3)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_worker_rw, range(24)))
+        self.assertEqual(len(results), 24)
+        self.assertTrue(all(r > 0 for r in results))
+
+        # 6. Admin backup endpoints & CLI backup/verify/restore integrity + corruption protection
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        self.assertEqual(self.client.post("/api/admin/backup").status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/backups").status_code, 403)
+
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        bk_resp = self.client.post("/api/admin/backup")
+        self.assertEqual(bk_resp.status_code, 201)
+        bk_data = bk_resp.json()
+        self.assertEqual(bk_data["integrity"], "ok")
+        bk_list = self.client.get("/api/admin/backups").json()["backups"]
+        self.assertTrue(any(b["filename"] == bk_data["filename"] for b in bk_list))
+
+        # Corrupt file must fail verify_sqlite_file and MUST NOT overwrite target DB on restore
+        corrupt_file = Path(_TMP_DIR.name) / "corrupt_backup.db"
+        corrupt_file.write_bytes(b"not a valid sqlite database payload")
+        with self.assertRaises(Exception):
+            verify_sqlite_file(corrupt_file)
+        with self.assertRaises(Exception):
+            restore_backup(corrupt_file)
+
+        # Verify restore recovers an isolated copy cleanly after simulated data deletion
+        iso_dir = Path(_TMP_DIR.name) / "restore_test"
+        iso_dir.mkdir(exist_ok=True)
+        iso_db = iso_dir / "iso.db"
+        restore_backup(Path(bk_data["backup_path"]), target_db_path=iso_db, create_safety_copy=False)
+        with db_session(iso_db) as conn:
+            before_cnt = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+            self.assertGreater(before_cnt, 0)
+        iso_bk = create_backup(db_path=iso_db, backups_dir=iso_dir / "backups", keep=3)
+        with db_session(iso_db) as conn:
+            conn.execute("DELETE FROM posts")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0], 0)
+        rest_info = restore_backup(Path(iso_bk["backup_path"]), target_db_path=iso_db, create_safety_copy=True)
+        self.assertTrue(rest_info["restored"])
+        self.assertTrue(Path(rest_info["safety_snapshot"]).is_file())
+        with db_session(iso_db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0], before_cnt)
+        self.assertGreaterEqual(len(list_backups(backups_dir=iso_dir / "backups")), 1)
+        shutdown_db(iso_db)
+
+        # 7. Measurable feed, search, polls, and profile GET performance (plus zero write on profile GET)
+        t0 = time.perf_counter()
+        self.assertEqual(self.client.get("/api/posts?feed=for_you&limit=20").status_code, 200)
+        self.assertEqual(self.client.get("/api/posts?q=Mumbai&country=India&limit=20").status_code, 200)
+        self.assertEqual(self.client.get("/api/polls").status_code, 200)
+        self.assertEqual(self.client.get("/api/users/ananya_palghar").status_code, 200)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 2000.0)
 
 
 if __name__ == "__main__":

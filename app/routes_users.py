@@ -3,7 +3,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from app.database import db_session, rows_to_dicts
+from app.database import new_id, rows_to_dicts, run_db_async
 from app.security import get_current_user, require_user, utc_now_iso
 from app.utils import (
     apply_location_filters,
@@ -26,7 +26,7 @@ async def search_users(request: Request):
     limit = parse_int_query(qp.get("limit"), "limit", 20, 1, 50)
     offset = parse_int_query(qp.get("offset"), "offset", 0, 0, 100000)
 
-    with db_session() as conn:
+    def _work(conn):
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
         where = ["u.is_banned = 0", "u.is_suspended = 0"]
@@ -95,12 +95,15 @@ async def search_users(request: Request):
             d["is_following"] = bool(d["is_following"])
             d["is_verified_badge"] = bool(d["is_verified_badge"])
             users.append(d)
-        return JSONResponse({"users": users, "has_more": has_more})
+        return {"users": users, "has_more": has_more}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def get_user_profile(request: Request):
     username = request.path_params["username"].strip().lower()
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
         row = conn.execute(
             """
@@ -178,7 +181,7 @@ async def get_user_profile(request: Request):
                 (profile["id"],),
             ).fetchall()
         )
-        rep = recompute_reputation(conn, profile["id"])
+        rep = recompute_reputation(conn, profile["id"], persist=False)
         profile["followers_count"] = followers_count
         profile["following_count"] = following_count
         profile["posts_count"] = posts_count
@@ -188,12 +191,15 @@ async def get_user_profile(request: Request):
         profile["is_verified_badge"] = bool(profile["is_verified_badge"])
         profile["badges"] = badges
         profile["reputation"] = rep
-        return JSONResponse({"profile": profile, "posts": posts})
+        return {"profile": profile, "posts": posts}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def update_profile(request: Request):
     body = await request.json()
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         display_name = str(body.get("display_name", user["display_name"])).strip()
         if not display_name or len(display_name) > 60:
@@ -219,7 +225,9 @@ async def update_profile(request: Request):
             (display_name, bio, location_id, location_label, show_location, utc_now_iso(), user["id"]),
         )
         updated = conn.execute("SELECT * FROM profiles WHERE user_id = ?", (user["id"],)).fetchone()
-        return JSONResponse({"profile": dict(updated)})
+        return {"profile": dict(updated)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def upload_avatar(request: Request):
@@ -227,19 +235,24 @@ async def upload_avatar(request: Request):
     avatar_file = form.get("avatar")
     if avatar_file is None:
         raise HTTPException(status_code=400, detail="No avatar file provided.")
+    await run_db_async(lambda conn: require_user(conn, request))
     url = await save_avatar_image(avatar_file)
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         conn.execute(
             "UPDATE profiles SET avatar_url = ?, updated_at = ? WHERE user_id = ?",
             (url, utc_now_iso(), user["id"]),
         )
-    return JSONResponse({"avatar_url": url})
+        return {"avatar_url": url}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def update_preferences(request: Request):
     body = await request.json()
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         allowed_themes = {"light", "dark", "system"}
         allowed_msgs = {"everyone", "following", "nobody"}
@@ -306,12 +319,15 @@ async def update_preferences(request: Request):
             (user["id"], preferred_language),
         )
         updated = conn.execute("SELECT * FROM user_preferences WHERE user_id = ?", (user["id"],)).fetchone()
-        return JSONResponse({"preferences": dict(updated)})
+        return {"preferences": dict(updated)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def follow_user(request: Request):
     target_id = request.path_params["user_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         if target_id == user["id"]:
             raise HTTPException(status_code=400, detail="You cannot follow yourself.")
@@ -350,12 +366,15 @@ async def follow_user(request: Request):
         followers_count = conn.execute(
             "SELECT COUNT(*) AS c FROM followers WHERE following_id = ?", (target_id,)
         ).fetchone()["c"]
-        return JSONResponse({"following": following, "followers_count": followers_count})
+        return {"following": following, "followers_count": followers_count}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def list_followers(request: Request):
     target_id = request.path_params["user_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         rows = conn.execute(
             """
             SELECT u.id, u.username, p.display_name, p.avatar_url, p.is_verified_badge
@@ -367,12 +386,15 @@ async def list_followers(request: Request):
             """,
             (target_id,),
         ).fetchall()
-        return JSONResponse({"users": rows_to_dicts(rows)})
+        return {"users": rows_to_dicts(rows)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def list_following(request: Request):
     target_id = request.path_params["user_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         rows = conn.execute(
             """
             SELECT u.id, u.username, p.display_name, p.avatar_url, p.is_verified_badge
@@ -384,12 +406,15 @@ async def list_following(request: Request):
             """,
             (target_id,),
         ).fetchall()
-        return JSONResponse({"users": rows_to_dicts(rows)})
+        return {"users": rows_to_dicts(rows)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def block_user(request: Request):
     target_id = request.path_params["user_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         if target_id == user["id"]:
             raise HTTPException(status_code=400, detail="You cannot block yourself.")
@@ -402,17 +427,18 @@ async def block_user(request: Request):
                 "DELETE FROM followers WHERE (follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?)",
                 (user["id"], target_id, target_id, user["id"]),
             )
-            return JSONResponse({"blocked": True})
-        else:
-            conn.execute(
-                "DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?",
-                (user["id"], target_id),
-            )
-            return JSONResponse({"blocked": False})
+            return {"blocked": True}
+        conn.execute(
+            "DELETE FROM user_blocks WHERE blocker_id = ? AND blocked_id = ?",
+            (user["id"], target_id),
+        )
+        return {"blocked": False}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def my_saved_posts(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         rows = conn.execute(
             """
@@ -432,7 +458,9 @@ async def my_saved_posts(request: Request):
             """,
             (user["id"],),
         ).fetchall()
-        return JSONResponse({"posts": enrich_posts(conn, rows, user)})
+        return {"posts": enrich_posts(conn, rows, user)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 user_routes = [

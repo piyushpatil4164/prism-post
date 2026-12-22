@@ -3,12 +3,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from app.database import db_session, new_id, rows_to_dicts
+from app.database import new_id, rows_to_dicts, run_db_async
 from app.security import require_user, utc_now_iso
 
 
 async def list_notifications(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         rows = conn.execute(
             """
@@ -26,22 +26,29 @@ async def list_notifications(request: Request):
             "SELECT COUNT(*) AS c FROM notifications WHERE user_id = ? AND is_read = 0",
             (user["id"],),
         ).fetchone()["c"]
-        return JSONResponse({"notifications": rows_to_dicts(rows), "unread_count": unread})
+        return {"notifications": rows_to_dicts(rows), "unread_count": unread}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def mark_all_notifications_read(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0", (user["id"],))
-        return JSONResponse({"ok": True})
+        return {"ok": True}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def mark_notification_read(request: Request):
     nid = request.path_params["notification_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         conn.execute("UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?", (nid, user["id"]))
-        return JSONResponse({"ok": True})
+        return {"ok": True}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 def _pair_key(u1: str, u2: str) -> str:
@@ -76,7 +83,7 @@ def _can_message(conn, sender_id: str, target_id: str) -> None:
 
 
 async def list_conversations(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         rows = conn.execute(
             """
@@ -95,14 +102,18 @@ async def list_conversations(request: Request):
             """,
             (user["id"], user["id"], user["id"]),
         ).fetchall()
-        return JSONResponse({"conversations": rows_to_dicts(rows)})
+        return {"conversations": rows_to_dicts(rows)}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def start_conversation(request: Request):
     body = await request.json()
     target_user_id = str(body.get("user_id", "")).strip()
     target_username = str(body.get("username", "")).strip().lower()
-    with db_session() as conn:
+
+    def _work(conn):
+        nonlocal target_user_id
         user = require_user(conn, request)
         if not target_user_id and target_username:
             row = conn.execute("SELECT id FROM users WHERE username = ?", (target_username,)).fetchone()
@@ -114,7 +125,7 @@ async def start_conversation(request: Request):
         pkey = _pair_key(user["id"], target_user_id)
         existing = conn.execute("SELECT id FROM conversations WHERE participant_key = ?", (pkey,)).fetchone()
         if existing:
-            return JSONResponse({"conversation_id": existing["id"]})
+            return {"conversation_id": existing["id"]}, 200
 
         cid = new_id()
         now = utc_now_iso()
@@ -130,21 +141,23 @@ async def start_conversation(request: Request):
             "INSERT INTO conversation_participants (conversation_id, user_id) VALUES (?, ?)",
             (cid, target_user_id),
         )
-        return JSONResponse({"conversation_id": cid}, status_code=201)
+        return {"conversation_id": cid}, 201
+
+    payload, status_code = await run_db_async(_work)
+    return JSONResponse(payload, status_code=status_code)
 
 
 async def conversation_messages(request: Request):
     cid = request.path_params["conversation_id"]
-    with db_session() as conn:
-        user = require_user(conn, request)
-        member = conn.execute(
-            "SELECT 1 FROM conversation_participants WHERE conversation_id = ? AND user_id = ?",
-            (cid, user["id"]),
-        ).fetchone()
-        if not member:
-            raise HTTPException(status_code=403, detail="You are not a participant in this conversation.")
-
-        if request.method == "GET":
+    if request.method == "GET":
+        def _work_get(conn):
+            user = require_user(conn, request)
+            member = conn.execute(
+                "SELECT 1 FROM conversation_participants WHERE conversation_id = ? AND user_id = ?",
+                (cid, user["id"]),
+            ).fetchone()
+            if not member:
+                raise HTTPException(status_code=403, detail="You are not a participant in this conversation.")
             conn.execute(
                 "UPDATE messages SET is_read = 1 WHERE conversation_id = ? AND sender_id <> ? AND is_read = 0",
                 (cid, user["id"]),
@@ -161,14 +174,23 @@ async def conversation_messages(request: Request):
                 """,
                 (cid,),
             ).fetchall()
-            return JSONResponse({"messages": rows_to_dicts(rows)})
+            return {"messages": rows_to_dicts(rows)}
 
-        # POST message
-        body_json = await request.json()
-        text = str(body_json.get("body", "")).strip()
-        if not text or len(text) > 2000:
-            raise HTTPException(status_code=400, detail="Message must be 1-2000 characters.")
+        return JSONResponse(await run_db_async(_work_get))
 
+    body_json = await request.json()
+    text = str(body_json.get("body", "")).strip()
+    if not text or len(text) > 2000:
+        raise HTTPException(status_code=400, detail="Message must be 1-2000 characters.")
+
+    def _work_post(conn):
+        user = require_user(conn, request)
+        member = conn.execute(
+            "SELECT 1 FROM conversation_participants WHERE conversation_id = ? AND user_id = ?",
+            (cid, user["id"]),
+        ).fetchone()
+        if not member:
+            raise HTTPException(status_code=403, detail="You are not a participant in this conversation.")
         other = conn.execute(
             "SELECT user_id FROM conversation_participants WHERE conversation_id = ? AND user_id <> ?",
             (cid, user["id"]),
@@ -193,7 +215,9 @@ async def conversation_messages(request: Request):
             """,
             (mid,),
         ).fetchone()
-        return JSONResponse({"message": dict(msg_row)}, status_code=201)
+        return {"message": dict(msg_row)}
+
+    return JSONResponse(await run_db_async(_work_post), status_code=201)
 
 
 async def submit_report(request: Request):
@@ -214,7 +238,7 @@ async def submit_report(request: Request):
     if not target_id:
         raise HTTPException(status_code=400, detail="Target ID is required.")
 
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         rid = new_id()
         conn.execute(
@@ -233,7 +257,9 @@ async def submit_report(request: Request):
                 """,
                 (utc_now_iso(), target_id),
             )
-        return JSONResponse({"report_id": rid, "status": "pending"}, status_code=201)
+        return {"report_id": rid, "status": "pending"}
+
+    return JSONResponse(await run_db_async(_work), status_code=201)
 
 
 social_routes = [

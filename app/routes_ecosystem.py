@@ -6,7 +6,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from app.database import db_session, new_id, rows_to_dicts
+from app.database import db_session, new_id, rows_to_dicts, run_db_async
 from app.security import get_current_user, require_role, require_user, utc_now_iso
 from app.services_ai import (
     answer_story_context,
@@ -43,7 +43,7 @@ async def list_or_create_stories(request: Request):
         status = qp.get("status", "").strip()
         q = qp.get("q", "").strip()
         saved_only = qp.get("saved") == "1"
-        with db_session() as conn:
+        def _get_stories(conn):
             viewer = get_current_user(conn, request)
             viewer_id = viewer["id"] if viewer else ""
             where = ["ls.is_removed = 0"]
@@ -63,7 +63,7 @@ async def list_or_create_stories(request: Request):
                 params.extend([like_q, like_q, like_q])
             if saved_only:
                 if not viewer_id:
-                    return JSONResponse({"stories": []})
+                    return {"stories": []}
                 where.append("EXISTS(SELECT 1 FROM saved_stories ss2 WHERE ss2.story_id = ls.id AND ss2.user_id = ?)")
                 params.append(viewer_id)
 
@@ -92,7 +92,9 @@ async def list_or_create_stories(request: Request):
                 d["is_saved"] = bool(d["is_saved"])
                 d["is_breaking"] = bool(d["is_breaking"])
                 stories.append(d)
-            return JSONResponse({"stories": stories})
+            return {"stories": stories}
+
+        return JSONResponse(await run_db_async(_get_stories))
 
     # POST create live story (optionally from existing post_id)
     body = await request.json()
@@ -166,7 +168,8 @@ async def list_or_create_stories(request: Request):
 
 async def get_story_detail(request: Request):
     sid = request.path_params["story_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
         row = conn.execute(
@@ -206,7 +209,9 @@ async def get_story_detail(request: Request):
         story["is_following"] = bool(story["is_following"])
         story["is_saved"] = bool(story["is_saved"])
         story["is_breaking"] = bool(story["is_breaking"])
-        return JSONResponse({"story": story, "updates": updates})
+        return {"story": story, "updates": updates}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def add_story_update(request: Request):
@@ -328,7 +333,8 @@ async def story_ai_ask(request: Request):
 
 async def prism_pulse(request: Request):
     selected_loc = request.query_params.get("location_id", "loc-mumbai").strip()
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
 
         base_sql = """
@@ -447,20 +453,20 @@ async def prism_pulse(request: Request):
                 viewer,
             )
 
-        return JSONResponse(
-            {
-                "mumbai_pulse": mumbai_pulse,
-                "palghar_pulse": palghar_pulse,
-                "nearby_pulse": nearby_pulse,
-                "global_pulse": global_pulse,
-                "developing_stories": stories,
-                "civic_issues": civic_issues,
-                "upcoming_events": upcoming_events,
-                "trending_topics": trending_topics,
-                "trending_locations": trending_locations,
-                "followed_updates": followed_updates,
-            }
-        )
+        return {
+            "mumbai_pulse": mumbai_pulse,
+            "palghar_pulse": palghar_pulse,
+            "nearby_pulse": nearby_pulse,
+            "global_pulse": global_pulse,
+            "developing_stories": stories,
+            "civic_issues": civic_issues,
+            "upcoming_events": upcoming_events,
+            "trending_topics": trending_topics,
+            "trending_locations": trending_locations,
+            "followed_updates": followed_updates,
+        }
+
+    return JSONResponse(await run_db_async(_work))
 
 
 # ---------------- COMMUNITY GROUPS ---------------- #
@@ -471,7 +477,7 @@ async def list_or_create_groups(request: Request):
         q = qp.get("q", "").strip()
         loc_id = qp.get("location_id", "").strip()
         mine = qp.get("mine") == "1"
-        with db_session() as conn:
+        def _get_groups(conn):
             viewer = get_current_user(conn, request)
             viewer_id = viewer["id"] if viewer else ""
             where = ["g.is_removed = 0"]
@@ -485,7 +491,7 @@ async def list_or_create_groups(request: Request):
                 params.append(loc_id)
             if mine:
                 if not viewer_id:
-                    return JSONResponse({"groups": []})
+                    return {"groups": []}
                 where.append("EXISTS(SELECT 1 FROM group_members gm2 WHERE gm2.group_id = g.id AND gm2.user_id = ? AND gm2.status = 'active')")
                 params.append(viewer_id)
 
@@ -501,7 +507,9 @@ async def list_or_create_groups(request: Request):
                 """,
                 params,
             ).fetchall()
-            return JSONResponse({"groups": rows_to_dicts(rows)})
+            return {"groups": rows_to_dicts(rows)}
+
+        return JSONResponse(await run_db_async(_get_groups))
 
     body = await request.json()
     name = str(body.get("name", "")).strip()
@@ -538,7 +546,8 @@ async def list_or_create_groups(request: Request):
 
 async def group_detail(request: Request):
     gid = request.path_params["group_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
         group = conn.execute(
@@ -563,16 +572,14 @@ async def group_detail(request: Request):
         is_platform_mod = viewer is not None and viewer["role"] in {"moderator", "admin"}
 
         if group["privacy"] == "private" and not is_active_member and not is_platform_mod:
-            return JSONResponse(
-                {
-                    "group": dict(group),
-                    "my_membership": dict(membership) if membership else None,
-                    "restricted": True,
-                    "posts": [],
-                    "members": [],
-                    "polls": [],
-                }
-            )
+            return {
+                "group": dict(group),
+                "my_membership": dict(membership) if membership else None,
+                "restricted": True,
+                "posts": [],
+                "members": [],
+                "polls": [],
+            }
 
         posts = rows_to_dicts(
             conn.execute(
@@ -588,20 +595,26 @@ async def group_detail(request: Request):
                 (gid,),
             ).fetchall()
         )
+        replies_by_post: dict[str, list[dict[str, Any]]] = {}
+        if posts:
+            gp_ids = [gp["id"] for gp in posts]
+            gp_ph = ",".join("?" for _ in gp_ids)
+            reply_rows = conn.execute(
+                f"""
+                SELECT gd.*, u.username AS author_username, p.display_name AS author_display_name
+                FROM group_discussions gd
+                JOIN users u ON u.id = gd.author_id
+                JOIN profiles p ON p.user_id = u.id
+                WHERE gd.group_post_id IN ({gp_ph}) AND gd.is_removed = 0
+                ORDER BY gd.created_at ASC
+                """,
+                gp_ids,
+            ).fetchall()
+            for r in reply_rows:
+                replies_by_post.setdefault(r["group_post_id"], []).append(dict(r))
         for gp in posts:
-            gp["replies"] = rows_to_dicts(
-                conn.execute(
-                    """
-                    SELECT gd.*, u.username AS author_username, p.display_name AS author_display_name
-                    FROM group_discussions gd
-                    JOIN users u ON u.id = gd.author_id
-                    JOIN profiles p ON p.user_id = u.id
-                    WHERE gd.group_post_id = ? AND gd.is_removed = 0
-                    ORDER BY gd.created_at ASC
-                    """,
-                    (gp["id"],),
-                ).fetchall()
-            )
+            gp["replies"] = replies_by_post.get(gp["id"], [])
+
         members = rows_to_dicts(
             conn.execute(
                 """
@@ -616,16 +629,16 @@ async def group_detail(request: Request):
             ).fetchall()
         )
         polls = _fetch_polls(conn, viewer_id, group_id=gid)
-        return JSONResponse(
-            {
-                "group": dict(group),
-                "my_membership": dict(membership) if membership else None,
-                "restricted": False,
-                "posts": posts,
-                "members": members,
-                "polls": polls,
-            }
-        )
+        return {
+            "group": dict(group),
+            "my_membership": dict(membership) if membership else None,
+            "restricted": False,
+            "posts": posts,
+            "members": members,
+            "polls": polls,
+        }
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def join_or_leave_group(request: Request):
@@ -1016,19 +1029,30 @@ def _fetch_polls(conn: Any, viewer_id: str, location_id: str = "", group_id: str
         """,
         params,
     ).fetchall()
+    if not rows:
+        return []
+    poll_ids = [r["id"] for r in rows]
+    ph = ",".join("?" for _ in poll_ids)
+    opts_by_poll: dict[str, list[dict[str, Any]]] = {}
+    for opt in conn.execute(
+        f"SELECT * FROM poll_options WHERE poll_id IN ({ph}) ORDER BY sort_order ASC",
+        poll_ids,
+    ).fetchall():
+        opts_by_poll.setdefault(opt["poll_id"], []).append(dict(opt))
+
+    votes_by_poll: dict[str, str] = {}
+    if viewer_id:
+        for v in conn.execute(
+            f"SELECT poll_id, option_id FROM poll_votes WHERE user_id = ? AND poll_id IN ({ph})",
+            [viewer_id, *poll_ids],
+        ).fetchall():
+            votes_by_poll[v["poll_id"]] = v["option_id"]
+
     out = []
     for r in rows:
         d = dict(r)
-        opts = rows_to_dicts(
-            conn.execute("SELECT * FROM poll_options WHERE poll_id = ? ORDER BY sort_order ASC", (d["id"],)).fetchall()
-        )
-        my_vote = (
-            conn.execute("SELECT option_id FROM poll_votes WHERE poll_id = ? AND user_id = ?", (d["id"], viewer_id)).fetchone()
-            if viewer_id
-            else None
-        )
-        d["options"] = opts
-        d["my_vote_option_id"] = my_vote["option_id"] if my_vote else None
+        d["options"] = opts_by_poll.get(d["id"], [])
+        d["my_vote_option_id"] = votes_by_poll.get(d["id"])
         out.append(d)
     return out
 
@@ -1037,9 +1061,12 @@ async def list_or_create_polls(request: Request):
     if request.method == "GET":
         loc_id = request.query_params.get("location_id", "").strip()
         group_id = request.query_params.get("group_id", "").strip()
-        with db_session() as conn:
+
+        def _get_polls(conn):
             viewer = get_current_user(conn, request)
-            return JSONResponse({"polls": _fetch_polls(conn, viewer["id"] if viewer else "", loc_id, group_id)})
+            return {"polls": _fetch_polls(conn, viewer["id"] if viewer else "", loc_id, group_id)}
+
+        return JSONResponse(await run_db_async(_get_polls))
 
     body = await request.json()
     question = str(body.get("question", "")).strip()
@@ -1054,7 +1081,7 @@ async def list_or_create_polls(request: Request):
     if len(options) < 2 or len(options) > 6:
         raise HTTPException(status_code=400, detail="Please provide 2 to 6 answer options.")
 
-    with db_session() as conn:
+    def _create_poll(conn):
         user = require_user(conn, request)
         pid = new_id()
         conn.execute(
@@ -1069,14 +1096,17 @@ async def list_or_create_polls(request: Request):
                 "INSERT INTO poll_options (id, poll_id, label, votes_count, sort_order) VALUES (?, ?, ?, 0, ?)",
                 (new_id(), pid, opt[:120], idx),
             )
-        return JSONResponse({"poll_id": pid}, status_code=201)
+        return {"poll_id": pid}
+
+    return JSONResponse(await run_db_async(_create_poll), status_code=201)
 
 
 async def vote_poll(request: Request):
     pid = request.path_params["poll_id"]
     body = await request.json()
     option_id = str(body.get("option_id", "")).strip()
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         poll = conn.execute("SELECT * FROM polls WHERE id = ? AND is_removed = 0", (pid,)).fetchone()
         if not poll:
@@ -1098,7 +1128,9 @@ async def vote_poll(request: Request):
         )
         total = conn.execute("SELECT COUNT(*) AS c FROM poll_votes WHERE poll_id = ?", (pid,)).fetchone()["c"]
         conn.execute("UPDATE polls SET total_votes = ? WHERE id = ?", (total, pid))
-        return JSONResponse({"voted": True, "poll": _fetch_polls(conn, user["id"])[0] if False else {"id": pid, "total_votes": total}})
+        return {"voted": True, "poll": {"id": pid, "total_votes": total}}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 # ---------------- LOCAL EVENTS CALENDAR ---------------- #
@@ -1170,7 +1202,7 @@ async def list_or_create_events(request: Request):
         area = qp.get("area", "").strip()
         cat_id = qp.get("category_id", "").strip()
         q = qp.get("q", "").strip()
-        with db_session() as conn:
+        def _get_events(conn):
             viewer = get_current_user(conn, request)
             viewer_id = viewer["id"] if viewer else ""
             where = ["e.moderation_status = 'approved'"]
@@ -1220,10 +1252,14 @@ async def list_or_create_events(request: Request):
                 ).fetchall()
                 my_out = [_serialize_event_row(r) for r in my_rows]
 
-            return JSONResponse({"events": out, "my_events": my_out})
+            return {"events": out, "my_events": my_out}
 
+        return JSONResponse(await run_db_async(_get_events))
+
+    await run_db_async(lambda conn: require_user(conn, request))
     payload = await _parse_event_payload(request)
-    with db_session() as conn:
+
+    def _create_event(conn):
         user = require_user(conn, request)
         loc = conn.execute("SELECT name FROM locations WHERE id = ? AND is_active = 1", (payload["location_id"],)).fetchone()
         if not loc:
@@ -1257,15 +1293,17 @@ async def list_or_create_events(request: Request):
                 now,
             ),
         )
-        return JSONResponse({"event_id": eid, "moderation_status": mod_status}, status_code=201)
+        return {"event_id": eid, "moderation_status": mod_status}
+
+    return JSONResponse(await run_db_async(_create_event), status_code=201)
 
 
 async def event_detail_or_update(request: Request):
     eid = request.path_params["event_id"]
-    with db_session() as conn:
-        viewer = get_current_user(conn, request)
-        viewer_id = viewer["id"] if viewer else ""
-        if request.method == "GET":
+    if request.method == "GET":
+        def _get_evt(conn):
+            viewer = get_current_user(conn, request)
+            viewer_id = viewer["id"] if viewer else ""
             row = conn.execute(f"{_EVENT_SELECT} WHERE e.id = ?", (viewer_id, eid)).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Event not found.")
@@ -1275,8 +1313,11 @@ async def event_detail_or_update(request: Request):
                 raise HTTPException(status_code=404, detail="Event not found.")
             if row["moderation_status"] == "removed" and not is_mod:
                 raise HTTPException(status_code=404, detail="Event not found.")
-            return JSONResponse({"event": _serialize_event_row(row)})
+            return {"event": _serialize_event_row(row)}
 
+        return JSONResponse(await run_db_async(_get_evt))
+
+    def _check_perm(conn):
         user = require_user(conn, request)
         existing = conn.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
         if not existing:
@@ -1287,8 +1328,10 @@ async def event_detail_or_update(request: Request):
         if existing["moderation_status"] in {"rejected", "removed"} and not is_mod:
             raise HTTPException(status_code=403, detail="Rejected or removed events cannot be resubmitted.")
 
+    await run_db_async(_check_perm)
     payload = await _parse_event_payload(request)
-    with db_session() as conn:
+
+    def _update_evt(conn):
         user = require_user(conn, request)
         existing = conn.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
         loc = conn.execute("SELECT name FROM locations WHERE id = ? AND is_active = 1", (payload["location_id"],)).fetchone()
@@ -1321,12 +1364,15 @@ async def event_detail_or_update(request: Request):
                 eid,
             ),
         )
-        return JSONResponse({"event_id": eid, "moderation_status": next_status})
+        return {"event_id": eid, "moderation_status": next_status}
+
+    return JSONResponse(await run_db_async(_update_evt))
 
 
 async def toggle_event_interested(request: Request):
     eid = request.path_params["event_id"]
-    with db_session() as conn:
+
+    def _work(conn):
         user = require_user(conn, request)
         if not conn.execute("SELECT 1 FROM events WHERE id = ? AND moderation_status = 'approved'", (eid,)).fetchone():
             raise HTTPException(status_code=404, detail="Event not found or not yet approved.")
@@ -1338,7 +1384,9 @@ async def toggle_event_interested(request: Request):
             interested = False
         cnt = conn.execute("SELECT COUNT(*) AS c FROM event_participants WHERE event_id = ?", (eid,)).fetchone()["c"]
         conn.execute("UPDATE events SET interested_count = ? WHERE id = ?", (cnt, eid))
-        return JSONResponse({"interested": interested, "interested_count": cnt})
+        return {"interested": interested, "interested_count": cnt}
+
+    return JSONResponse(await run_db_async(_work))
 
 
 # ---------------- UNIFIED ADVANCED SEARCH ---------------- #
@@ -1367,7 +1415,7 @@ async def unified_search(request: Request):
     df_ts = f"{date_from}T00:00:00Z" if date_from and len(date_from) == 10 else date_from
     dt_ts = f"{date_to}T23:59:59Z" if date_to and len(date_to) == 10 else date_to
 
-    with db_session() as conn:
+    def _run_unified_search(conn):
         cat_ids = expand_category_ids(conn, cat_id) if cat_id else []
         like_q = f"%{q}%" if q else ""
 
@@ -1555,7 +1603,9 @@ async def unified_search(request: Request):
             ).fetchall()
         )
 
-        return JSONResponse({"stories": stories, "civic_issues": civic, "groups": groups, "events": events})
+        return {"stories": stories, "civic_issues": civic, "groups": groups, "events": events}
+
+    return JSONResponse(await run_db_async(_run_unified_search))
 
 
 # ---------------- AI & TRANSLATION ---------------- #
@@ -1564,8 +1614,7 @@ async def ai_suggest_category_route(request: Request):
     body = await request.json()
     caption = str(body.get("caption", ""))
     description = str(body.get("description", ""))
-    with db_session() as conn:
-        cats = rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall())
+    cats = await run_db_async(lambda conn: rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall()))
     return JSONResponse(suggest_category(caption, description, cats))
 
 
@@ -1575,8 +1624,8 @@ async def ai_check_duplicate_route(request: Request):
     description = str(body.get("description", ""))
     location_id = str(body.get("location_id", ""))
     category_id = str(body.get("category_id", ""))
-    with db_session() as conn:
-        return JSONResponse(detect_duplicate_reports(conn, caption, description, location_id, category_id))
+    res = await run_db_async(lambda conn: detect_duplicate_reports(conn, caption, description, location_id, category_id))
+    return JSONResponse(res)
 
 
 async def translate_route(request: Request):

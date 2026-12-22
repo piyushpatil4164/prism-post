@@ -1,9 +1,12 @@
+import logging
 import mimetypes
 import secrets
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 
+import anyio
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
@@ -12,7 +15,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from app.config import settings
-from app.database import init_db
+from app.database import init_db, run_db_async, shutdown_db
 from app.routes_admin import admin_routes
 from app.routes_auth import auth_routes
 from app.routes_ecosystem import ecosystem_routes
@@ -20,6 +23,13 @@ from app.routes_posts import post_routes
 from app.routes_social import social_routes
 from app.routes_users import user_routes
 from app.security import CSRF_COOKIE_NAME, is_rate_limit_enabled, rate_limiter
+
+logger = logging.getLogger("prism_post")
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
 
 _CSP_POLICY = (
     "default-src 'self'; "
@@ -141,12 +151,40 @@ class SecurityAndHardeningMiddleware:
 
 @asynccontextmanager
 async def lifespan(app):
-    init_db()
-    yield
+    await anyio.to_thread.run_sync(init_db)
+    logger.info("Prism Post runtime started")
+    try:
+        yield
+    finally:
+        await anyio.to_thread.run_sync(shutdown_db)
+        logger.info("Prism Post runtime shutdown complete")
 
 
 async def http_exception_handler(request: Request, exc: HTTPException):
     return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+
+async def sqlite_operational_exception_handler(request: Request, exc: sqlite3.OperationalError):
+    msg = str(exc).lower()
+    if "locked" in msg or "busy" in msg:
+        logger.warning("SQLite busy/locked on %s %s: %s", request.method, request.url.path, exc)
+        return JSONResponse(
+            {"detail": "Database is temporarily busy. Please retry shortly."},
+            status_code=503,
+            headers={"Retry-After": "2"},
+        )
+    logger.exception("SQLite operational error on %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "Database error occurred."}, status_code=500)
+
+
+async def sqlite_exception_handler(request: Request, exc: sqlite3.Error):
+    logger.exception("Unhandled SQLite error on %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "Database error occurred."}, status_code=500)
+
+
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.exception("Unhandled server exception on %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "Internal server error."}, status_code=500)
 
 
 async def index_page(request: Request):
@@ -154,7 +192,12 @@ async def index_page(request: Request):
 
 
 async def health_check(request: Request):
-    return JSONResponse({"status": "ok", "app": settings.APP_NAME})
+    try:
+        ok = await run_db_async(lambda conn: conn.execute("SELECT 1").fetchone()[0] == 1)
+    except sqlite3.Error as exc:
+        logger.error("Health check database failure: %s", exc)
+        return JSONResponse({"status": "error", "app": settings.APP_NAME, "db": "unavailable"}, status_code=503)
+    return JSONResponse({"status": "ok" if ok else "error", "app": settings.APP_NAME, "db": "ok" if ok else "error"})
 
 
 async def serve_upload(request: Request):
@@ -164,7 +207,7 @@ async def serve_upload(request: Request):
         raise HTTPException(status_code=400, detail="Invalid filename.")
     file_path = (settings.UPLOADS_DIR / filename).resolve()
     uploads_root = settings.UPLOADS_DIR.resolve()
-    if not str(file_path).startswith(str(uploads_root)) or not file_path.is_file():
+    if not file_path.is_relative_to(uploads_root) or not file_path.is_file():
         raise HTTPException(status_code=404, detail="Media file not found.")
 
     file_size = file_path.stat().st_size
@@ -231,7 +274,12 @@ def create_app() -> Starlette:
     app = Starlette(
         routes=routes,
         lifespan=lifespan,
-        exception_handlers={HTTPException: http_exception_handler},
+        exception_handlers={
+            HTTPException: http_exception_handler,
+            sqlite3.OperationalError: sqlite_operational_exception_handler,
+            sqlite3.Error: sqlite_exception_handler,
+            Exception: unhandled_exception_handler,
+        },
     )
     app.add_middleware(SecurityAndHardeningMiddleware)
     return app

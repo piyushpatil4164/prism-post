@@ -8,13 +8,14 @@ from starlette.responses import JSONResponse, RedirectResponse
 from starlette.routing import Route
 
 from app.config import settings
-from app.database import db_session, hash_password, new_id, verify_password
+from app.database import hash_password, new_id, run_db_async, verify_password
 from app.security import (
     attach_session_cookie,
     clear_session_cookie,
     create_session,
     ensure_csrf_cookie,
     get_current_user,
+    is_trusted_for_direct_publishing,
     require_user,
     revoke_session_from_request,
     sha256_hex,
@@ -71,7 +72,7 @@ async def register(request: Request):
         raise HTTPException(status_code=400, detail="Display name must be at most 60 characters.")
     location_id = body.get("location_id") or "loc-mumbai"
 
-    with db_session() as conn:
+    def _work(conn):
         dup = conn.execute(
             "SELECT id, email, username FROM users WHERE email = ? OR username = ?",
             (email, username),
@@ -129,7 +130,9 @@ async def register(request: Request):
             """,
             (user_id,),
         ).fetchone()
-        payload = _build_me_payload(conn, dict(user))
+        user_dict = dict(user)
+        user_dict["is_trusted_contributor"] = False
+        payload = _build_me_payload(conn, user_dict)
         payload["verification_sent"] = sent
         if not sent:
             if settings.allow_dev_tokens():
@@ -140,7 +143,9 @@ async def register(request: Request):
                     "Account created. Email verification delivery is currently unavailable "
                     "until an email provider is configured."
                 )
+        return payload, signed_cookie
 
+    payload, signed_cookie = await run_db_async(_work)
     resp = JSONResponse(payload, status_code=201)
     attach_session_cookie(resp, signed_cookie)
     return resp
@@ -158,7 +163,8 @@ async def verify_email(request: Request):
 
     tok_hash = sha256_hex(token)
     now_iso = utc_now_iso()
-    with db_session() as conn:
+
+    def _work(conn):
         row = conn.execute(
             """
             SELECT id, user_id FROM auth_tokens
@@ -172,14 +178,15 @@ async def verify_email(request: Request):
         conn.execute("UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?", (now_iso, row["user_id"]))
         conn.execute("UPDATE auth_tokens SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
 
+    await run_db_async(_work)
     return JSONResponse({"verified": True, "message": "Email verified successfully."})
 
 
 async def resend_verification(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = require_user(conn, request)
         if user["email_verified"]:
-            return JSONResponse({"message": "Your email is already verified."})
+            return {"message": "Your email is already verified."}
 
         if not settings.SMTP_HOST and not settings.allow_dev_tokens():
             raise HTTPException(
@@ -210,7 +217,9 @@ async def resend_verification(request: Request):
         if not sent and settings.allow_dev_tokens():
             res["dev_verification_token"] = raw_token
             res["dev_verification_url"] = verify_url
-        return JSONResponse(res)
+        return res
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def login(request: Request):
@@ -220,7 +229,7 @@ async def login(request: Request):
     if not identifier or not password:
         raise HTTPException(status_code=400, detail="Email/username and password are required.")
 
-    with db_session() as conn:
+    def _work(conn):
         user_row = conn.execute(
             "SELECT * FROM users WHERE email = ? OR username = ?",
             (identifier, identifier),
@@ -245,16 +254,18 @@ async def login(request: Request):
             """,
             (user_row["id"],),
         ).fetchone()
-        payload = _build_me_payload(conn, dict(user))
+        user_dict = dict(user)
+        user_dict["is_trusted_contributor"] = is_trusted_for_direct_publishing(conn, user_dict)
+        return _build_me_payload(conn, user_dict), signed_cookie
 
+    payload, signed_cookie = await run_db_async(_work)
     resp = JSONResponse(payload)
     attach_session_cookie(resp, signed_cookie)
     return resp
 
 
 async def logout(request: Request):
-    with db_session() as conn:
-        revoke_session_from_request(conn, request)
+    await run_db_async(lambda conn: revoke_session_from_request(conn, request))
     resp = JSONResponse({"logged_out": True})
     clear_session_cookie(resp)
     return resp
@@ -269,10 +280,10 @@ async def forgot_password(request: Request):
             detail="Password reset is unavailable because an email provider is not configured on this server.",
         )
 
-    with db_session() as conn:
+    def _work(conn):
         user = conn.execute("SELECT id, email FROM users WHERE email = ?", (email,)).fetchone()
         if not user:
-            return JSONResponse({"message": "If an account exists for that email, a reset link has been sent."})
+            return {"message": "If an account exists for that email, a reset link has been sent."}
 
         raw_token = secrets.token_urlsafe(32)
         conn.execute(
@@ -297,7 +308,9 @@ async def forgot_password(request: Request):
         if not sent and settings.allow_dev_tokens():
             res["dev_reset_token"] = raw_token
             res["dev_reset_url"] = reset_url
-        return JSONResponse(res)
+        return res
+
+    return JSONResponse(await run_db_async(_work))
 
 
 async def reset_password(request: Request):
@@ -309,7 +322,8 @@ async def reset_password(request: Request):
 
     tok_hash = sha256_hex(token)
     now_iso = utc_now_iso()
-    with db_session() as conn:
+
+    def _work(conn):
         row = conn.execute(
             """
             SELECT id, user_id FROM auth_tokens
@@ -331,22 +345,28 @@ async def reset_password(request: Request):
             (now_iso, row["user_id"]),
         )
 
+    await run_db_async(_work)
     return JSONResponse({"reset": True, "message": "Password updated. You can now sign in."})
 
 
 async def me(request: Request):
-    with db_session() as conn:
+    def _work(conn):
         user = get_current_user(conn, request)
         if not user:
-            return JSONResponse(
-                {
-                    "user": None,
-                    "google_oauth_enabled": bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET),
-                }
-            )
-        resp = JSONResponse(_build_me_payload(conn, user))
-        ensure_csrf_cookie(request, resp)
-        return resp
+            return None
+        return _build_me_payload(conn, user)
+
+    payload = await run_db_async(_work)
+    if payload is None:
+        return JSONResponse(
+            {
+                "user": None,
+                "google_oauth_enabled": bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET),
+            }
+        )
+    resp = JSONResponse(payload)
+    ensure_csrf_cookie(request, resp)
+    return resp
 
 
 async def google_oauth_start(request: Request):
