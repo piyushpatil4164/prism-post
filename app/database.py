@@ -203,13 +203,18 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
     if "media_type" not in vr_cols:
         conn.execute("ALTER TABLE verification_records ADD COLUMN media_type TEXT NOT NULL DEFAULT ''")
 
-    # Add content_hash to ai_summaries if missing
-    if "ai_summaries" in {
+    # Add content_hash to ai_summaries and translations if missing
+    existing_tables = {
         r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-    }:
+    }
+    if "ai_summaries" in existing_tables:
         ai_cols = _table_columns(conn, "ai_summaries")
         if "content_hash" not in ai_cols:
             conn.execute("ALTER TABLE ai_summaries ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+    if "translations" in existing_tables:
+        tr_cols = _table_columns(conn, "translations")
+        if "content_hash" not in tr_cols:
+            conn.execute("ALTER TABLE translations ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
 
     # Add new columns to user_preferences if missing
     pref_cols = _table_columns(conn, "user_preferences")

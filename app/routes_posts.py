@@ -720,6 +720,7 @@ async def update_post(request: Request):
             """,
             (caption, description, category_id, location_id, location_label, utc_now_iso(), post_id),
         )
+        conn.execute("DELETE FROM translations WHERE source_type = 'post' AND source_id = ?", (post_id,))
 
         # Re-sync hashtags
         conn.execute("DELETE FROM post_hashtags WHERE post_id = ?", (post_id,))
