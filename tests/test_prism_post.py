@@ -490,11 +490,14 @@ class PrismPostEndToEndTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/polls/{poll_id}/vote", json={"option_id": opt_id}).status_code, 200)
         self.assertEqual(self.client.post(f"/api/polls/{poll_id}/vote", json={"option_id": opt_id}).status_code, 409)
 
-        # Events Around You
+        # Events Around You: regular user submission starts as 'pending' and is hidden publicly until approved
         ev_res = self.client.post("/api/events", json={"title": "Palghar Heritage Walk", "description": "Guided walk", "category_id": "cat-events", "location_id": "loc-palghar", "starts_at": "2026-12-28T08:00:00Z"})
         self.assertEqual(ev_res.status_code, 201)
+        self.assertEqual(ev_res.json()["moderation_status"], "pending")
         eid = ev_res.json()["event_id"]
-        self.assertTrue(self.client.post(f"/api/events/{eid}/interested").json()["interested"])
+        # Pending event must not be publicly approved or allow interested votes yet
+        self.assertEqual(self.client.post(f"/api/events/{eid}/interested").status_code, 404)
+        self.__class__.pending_event_id = eid
 
         self.__class__.civic_id = ci_id
 
@@ -608,6 +611,283 @@ class PrismPostEndToEndTests(unittest.TestCase):
         finally:
             if orig_pw is not None:
                 os.environ["PRISM_ADMIN_PASSWORD"] = orig_pw
+
+    def test_11_search_accuracy_filters_pagination_and_validation(self):
+        # Create test posts across distinct types (text vs image), locations (country/state/city/area), and subcategories
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+
+        # Create a child category under cat-issues for subcategory filter coverage
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        subcat_res = self.client.post(
+            "/api/admin/categories",
+            json={"name": "Coastal Erosion", "parent_id": "cat-issues", "description": "Shoreline erosion updates"},
+        )
+        self.assertIn(subcat_res.status_code, (201, 409))
+
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        text_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Dahanu beach clean-up advisory note",
+                "description": "Community meeting near coastal promenade #Dahanu #Coast",
+                "category_id": "cat-coastal-erosion",
+                "subcategory": "shoreline",
+                "location_id": "loc-dahanu",
+                "location_label": "Dahanu Jetty Road",
+            },
+        )
+        self.assertEqual(text_post.status_code, 201)
+        text_pid = text_post.json()["post"]["id"]
+
+        london_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Thames commuter bridge inspection update",
+                "description": "Temporary pedestrian lane shift in central London.",
+                "category_id": "cat-traffic",
+                "location_id": "loc-london",
+            },
+            files=[("media", ("london.png", _make_png_bytes((2, 132, 199)), "image/png"))],
+        )
+        self.assertEqual(london_post.status_code, 201)
+        london_pid = london_post.json()["post"]["id"]
+
+        # 1. Country / state / city / area filters
+        uk_posts = self.client.get("/api/posts?country=United%20Kingdom").json()["posts"]
+        self.assertTrue(any(p["id"] == london_pid for p in uk_posts))
+        self.assertTrue(all(p["location"]["country"] == "United Kingdom" for p in uk_posts))
+
+        mh_posts = self.client.get("/api/posts?state=Maharashtra").json()["posts"]
+        self.assertTrue(all(p["location"]["state"] == "Maharashtra" for p in mh_posts))
+        self.assertFalse(any(p["id"] == london_pid for p in mh_posts))
+
+        mumbai_posts = self.client.get("/api/posts?city=Mumbai").json()["posts"]
+        self.assertGreaterEqual(len(mumbai_posts), 1)
+        self.assertTrue(all(p["location"]["district"] == "Mumbai" for p in mumbai_posts))
+
+        jetty_posts = self.client.get("/api/posts?area=Dahanu%20Jetty").json()["posts"]
+        self.assertTrue(any(p["id"] == text_pid for p in jetty_posts))
+
+        # 2. Category + child subcategory expansion & subcategory parameter
+        parent_expanded = self.client.get("/api/posts?category_id=cat-issues").json()["posts"]
+        self.assertTrue(any(p["id"] == text_pid for p in parent_expanded))
+        sub_filtered = self.client.get("/api/posts?subcategory=shoreline").json()["posts"]
+        self.assertTrue(any(p["id"] == text_pid for p in sub_filtered))
+        self.assertTrue(all(p["subcategory"] == "shoreline" for p in sub_filtered))
+
+        # 3. Post-type filters (text, photo, video)
+        text_only = self.client.get("/api/posts?post_type=text").json()["posts"]
+        self.assertTrue(any(p["id"] == text_pid for p in text_only))
+        self.assertTrue(all(len(p["media"]) == 0 for p in text_only))
+
+        photo_only = self.client.get("/api/posts?post_type=photo").json()["posts"]
+        self.assertTrue(any(p["id"] == london_pid for p in photo_only))
+        self.assertTrue(all(any(m["media_type"] == "image" for m in p["media"]) for p in photo_only))
+
+        video_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Boisar station monsoon clip",
+                "description": "Short video clip of platform commute",
+                "category_id": "cat-traffic",
+                "location_id": "loc-boisar",
+            },
+            files=[("media", ("clip.mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom", "video/mp4"))],
+        )
+        self.assertEqual(video_post.status_code, 201)
+        video_pid = video_post.json()["post"]["id"]
+        video_only = self.client.get("/api/posts?post_type=video").json()["posts"]
+        self.assertTrue(any(p["id"] == video_pid for p in video_only))
+        self.assertTrue(all(any(m["media_type"] == "video" for m in p["media"]) for p in video_only))
+
+        # Date filters (seeded posts use 2026-12-08, new posts use current date)
+        dec8_posts = self.client.get("/api/posts?date_from=2026-12-08&date_to=2026-12-08").json()["posts"]
+        self.assertGreaterEqual(len(dec8_posts), 1)
+        self.assertTrue(all(p["created_at"].startswith("2026-12-08") for p in dec8_posts))
+        future_empty = self.client.get("/api/posts?date_from=2099-01-01&date_to=2099-01-31").json()["posts"]
+        self.assertEqual(len(future_empty), 0)
+
+        # 4. Contributor search & verification filter
+        contrib_posts = self.client.get("/api/posts?contributor=ananya_palghar").json()["posts"]
+        self.assertTrue(any(p["id"] == text_pid for p in contrib_posts))
+        self.assertTrue(all((not p["is_anonymous"]) and p["author"]["username"] == "ananya_palghar" for p in contrib_posts))
+
+        verif_posts = self.client.get("/api/posts?verification_status=verified").json()["posts"]
+        self.assertTrue(all(p["verification_status"] == "verified" for p in verif_posts))
+
+        # 5. Combined filters + unified_search respecting location_id / category_id / country / date
+        combo = self.client.get(
+            "/api/posts?country=India&state=Maharashtra&category_id=cat-issues&subcategory=shoreline&post_type=text&contributor=ananya_palghar"
+        )
+        self.assertEqual(combo.status_code, 200)
+        self.assertEqual([p["id"] for p in combo.json()["posts"]], [text_pid])
+
+        eco_boisar = self.client.get("/api/search/all?q=Boisar&location_id=loc-boisar").json()
+        self.assertTrue(all(s["location_id"] == "loc-boisar" for s in eco_boisar["stories"]))
+        eco_wrong_loc = self.client.get("/api/search/all?q=Boisar&country=United%20Kingdom").json()
+        self.assertEqual(len(eco_wrong_loc["stories"]), 0)
+        self.assertEqual(len(eco_wrong_loc["civic_issues"]), 0)
+
+        # 6. Pagination and sorting preserving filters
+        p1 = self.client.get("/api/posts?country=India&sort=latest&limit=2&offset=0").json()
+        p2 = self.client.get("/api/posts?country=India&sort=latest&limit=2&offset=2").json()
+        self.assertEqual(len(p1["posts"]), 2)
+        self.assertTrue(p1["has_more"])
+        self.assertGreater(p1["total"], 2)
+        ids1 = {p["id"] for p in p1["posts"]}
+        ids2 = {p["id"] for p in p2["posts"]}
+        self.assertTrue(ids1.isdisjoint(ids2))
+
+        # 7. Invalid filter inputs return 400 instead of silently ignoring or 500 crashing
+        self.assertEqual(self.client.get("/api/posts?limit=abc").status_code, 400)
+        self.assertEqual(self.client.get("/api/posts?offset=-5").status_code, 400)
+        self.assertEqual(self.client.get("/api/posts?verification_status=bogus").status_code, 400)
+        self.assertEqual(self.client.get("/api/posts?post_type=audio").status_code, 400)
+        self.assertEqual(self.client.get("/api/posts?date_from=not-a-date").status_code, 400)
+        self.assertEqual(self.client.get("/api/posts?date_from=2026-12-31&date_to=2026-01-01").status_code, 400)
+        self.assertEqual(self.client.get("/api/posts?feed=unknown_feed").status_code, 400)
+        self.assertEqual(self.client.get("/api/map/posts?hours=999").status_code, 400)
+        self.assertEqual(self.client.get("/api/search/all?verification_status=invalid").status_code, 400)
+
+    def test_12_event_moderation_roles_and_approval_lifecycle(self):
+        # 1. Fresh regular user submits an event -> pending, hidden publicly
+        reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "username": "virar_organizer",
+                "email": "virar.org@example.com",
+                "password": "Password123",
+                "display_name": "Virar Organizer",
+                "location_id": "loc-virar",
+            },
+        )
+        self.assertEqual(reg.status_code, 201)
+        reg_ev = self.client.post(
+            "/api/events",
+            json={
+                "title": "Virar Monsoon Marathon",
+                "description": "Community 5K run",
+                "category_id": "cat-sports",
+                "location_id": "loc-virar",
+                "starts_at": "2026-12-30T06:30:00Z",
+            },
+        )
+        self.assertEqual(reg_ev.status_code, 201)
+        self.assertEqual(reg_ev.json()["moderation_status"], "pending")
+        reg_eid = reg_ev.json()["event_id"]
+
+        # Organizer sees it in my_events as pending; public events list does NOT include it
+        ev_list_org = self.client.get("/api/events").json()
+        self.assertFalse(any(e["id"] == reg_eid for e in ev_list_org["events"]))
+        self.assertTrue(any(e["id"] == reg_eid and e["moderation_status"] == "pending" for e in ev_list_org["my_events"]))
+
+        # Guest / other user cannot see pending event in public list, detail, search, or mark interested
+        self.client.post("/api/auth/logout")
+        self.assertFalse(any(e["id"] == reg_eid for e in self.client.get("/api/events").json()["events"]))
+        self.assertEqual(self.client.get(f"/api/events/{reg_eid}").status_code, 404)
+        self.assertFalse(any(e["id"] == reg_eid for e in self.client.get("/api/search/all?q=Virar").json()["events"]))
+
+        # 2. Moderator requests changes -> organizer edits & resubmits -> moderator approves
+        self.client.post("/api/auth/login", json={"identifier": "mod@prismpost.org", "password": "PrismAdmin!2026"})
+        bad_mod = self.client.post(f"/api/admin/events/{reg_eid}/moderate", json={"moderation_status": "bogus"})
+        self.assertEqual(bad_mod.status_code, 400)
+
+        req_chg = self.client.post(
+            f"/api/admin/events/{reg_eid}/moderate",
+            json={"moderation_status": "changes_requested", "moderation_notes": "Please specify exact assembly gate."},
+        )
+        self.assertEqual(req_chg.status_code, 200)
+        self.assertEqual(req_chg.json()["moderation_status"], "changes_requested")
+
+        # Organizer sees changes_requested and resubmits via PUT -> returns to pending
+        self.client.post("/api/auth/login", json={"identifier": "virar_organizer", "password": "Password123"})
+        my_evs = self.client.get("/api/events").json()["my_events"]
+        mine = next(e for e in my_evs if e["id"] == reg_eid)
+        self.assertEqual(mine["moderation_status"], "changes_requested")
+        self.assertIn("assembly gate", mine["moderation_notes"])
+
+        resub = self.client.put(
+            f"/api/events/{reg_eid}",
+            json={
+                "title": "Virar Monsoon Marathon",
+                "description": "Community 5K run starting from Gate 2.",
+                "category_id": "cat-sports",
+                "location_id": "loc-virar",
+                "location_label": "Virar West Gate 2",
+                "starts_at": "2026-12-30T06:30:00Z",
+            },
+        )
+        self.assertEqual(resub.status_code, 200)
+        self.assertEqual(resub.json()["moderation_status"], "pending")
+
+        # Moderator approves -> now publicly visible & interest voting works
+        self.client.post("/api/auth/login", json={"identifier": "mod@prismpost.org", "password": "PrismAdmin!2026"})
+        appr = self.client.post(f"/api/admin/events/{reg_eid}/moderate", json={"moderation_status": "approved", "moderation_notes": "Verified venue"})
+        self.assertEqual(appr.status_code, 200)
+        self.assertTrue(any(e["id"] == reg_eid for e in self.client.get("/api/events").json()["events"]))
+        self.assertTrue(self.client.post(f"/api/events/{reg_eid}/interested").json()["interested"])
+
+        # 3. Rejected event stays hidden and cannot be resubmitted by organizer
+        self.client.post("/api/auth/login", json={"identifier": "virar_organizer", "password": "Password123"})
+        rej_ev = self.client.post(
+            "/api/events",
+            json={
+                "title": "Unverified Pop-up Rally",
+                "description": "Incomplete details",
+                "category_id": "cat-events",
+                "location_id": "loc-virar",
+                "starts_at": "2026-12-31T10:00:00Z",
+            },
+        )
+        rej_eid = rej_ev.json()["event_id"]
+        self.client.post("/api/auth/login", json={"identifier": "mod@prismpost.org", "password": "PrismAdmin!2026"})
+        self.assertEqual(
+            self.client.post(f"/api/admin/events/{rej_eid}/moderate", json={"moderation_status": "rejected", "moderation_notes": "Duplicate / unsafe venue"}).status_code,
+            200,
+        )
+        self.assertFalse(any(e["id"] == rej_eid for e in self.client.get("/api/events").json()["events"]))
+        self.client.post("/api/auth/login", json={"identifier": "virar_organizer", "password": "Password123"})
+        self.assertEqual(
+            self.client.put(
+                f"/api/events/{rej_eid}",
+                json={"title": "Retry", "description": "Retry", "category_id": "cat-events", "location_id": "loc-virar", "starts_at": "2026-12-31T10:00:00Z"},
+            ).status_code,
+            403,
+        )
+
+        # 4. Trusted contributor (ananya_palghar granted trusted_contributor in test_09) publishes directly
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        me_ananya = self.client.get("/api/auth/me").json()["user"]
+        self.assertTrue(me_ananya["is_trusted_contributor"])
+        tr_ev = self.client.post(
+            "/api/events",
+            json={
+                "title": "Boisar Citizen Safety Workshop",
+                "description": "Direct trusted contributor event",
+                "category_id": "cat-safety",
+                "location_id": "loc-boisar",
+                "starts_at": "2026-12-29T16:00:00Z",
+            },
+        )
+        self.assertEqual(tr_ev.status_code, 201)
+        self.assertEqual(tr_ev.json()["moderation_status"], "approved")
+        self.assertTrue(any(e["id"] == tr_ev.json()["event_id"] for e in self.client.get("/api/events").json()["events"]))
+
+        # 5. Moderator/Admin publishes directly
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        adm_ev = self.client.post(
+            "/api/events",
+            json={
+                "title": "Mumbai Press Briefing",
+                "description": "Official editorial announcement",
+                "category_id": "cat-other",
+                "location_id": "loc-mumbai",
+                "starts_at": "2026-12-29T11:00:00Z",
+            },
+        )
+        self.assertEqual(adm_ev.status_code, 201)
+        self.assertEqual(adm_ev.json()["moderation_status"], "approved")
+        self.assertTrue(any(e["id"] == adm_ev.json()["event_id"] for e in self.client.get("/api/events").json()["events"]))
 
 
 if __name__ == "__main__":

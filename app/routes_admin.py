@@ -43,6 +43,7 @@ async def admin_overview(request: Request):
             "total_groups": conn.execute("SELECT COUNT(*) AS c FROM community_groups WHERE is_removed = 0").fetchone()["c"],
             "total_polls": conn.execute("SELECT COUNT(*) AS c FROM polls WHERE is_removed = 0").fetchone()["c"],
             "total_events": conn.execute("SELECT COUNT(*) AS c FROM events WHERE moderation_status <> 'removed'").fetchone()["c"],
+            "pending_events": conn.execute("SELECT COUNT(*) AS c FROM events WHERE moderation_status IN ('pending', 'changes_requested')").fetchone()["c"],
             "pending_evidence": conn.execute("SELECT COUNT(*) AS c FROM verification_records WHERE status = 'pending'").fetchone()["c"],
             "pending_appeals": conn.execute("SELECT COUNT(*) AS c FROM moderation_appeals WHERE status = 'pending'").fetchone()["c"],
         }
@@ -413,10 +414,11 @@ async def admin_manage_categories(request: Request):
             if not name:
                 raise HTTPException(status_code=400, detail="Category name is required.")
             cid = f"cat-{_slugify(name)}"
+            parent_id = str(body.get("parent_id", "")).strip() or None
             conn.execute(
                 """
-                INSERT INTO categories (id, name, slug, description, color, allow_anonymous, is_active, display_order)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO categories (id, name, slug, description, color, allow_anonymous, parent_id, is_active, display_order)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     cid,
@@ -425,6 +427,7 @@ async def admin_manage_categories(request: Request):
                     str(body.get("description", "")).strip(),
                     str(body.get("color", "#2563EB")).strip(),
                     int(bool(body.get("allow_anonymous", False))),
+                    parent_id,
                     int(body.get("display_order", 50)),
                 ),
             )
@@ -436,10 +439,12 @@ async def admin_manage_categories(request: Request):
         existing = conn.execute("SELECT * FROM categories WHERE id = ?", (cid,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Category not found.")
+        parent_id = body.get("parent_id", existing["parent_id"])
+        parent_id = (str(parent_id).strip() or None) if parent_id is not None else None
         conn.execute(
             """
             UPDATE categories
-            SET name = ?, description = ?, color = ?, allow_anonymous = ?, is_active = ?
+            SET name = ?, description = ?, color = ?, allow_anonymous = ?, parent_id = ?, is_active = ?
             WHERE id = ?
             """,
             (
@@ -447,6 +452,7 @@ async def admin_manage_categories(request: Request):
                 str(body.get("description", existing["description"])).strip(),
                 str(body.get("color", existing["color"])).strip(),
                 int(bool(body.get("allow_anonymous", existing["allow_anonymous"]))),
+                parent_id,
                 int(bool(body.get("is_active", existing["is_active"]))),
                 cid,
             ),
@@ -535,9 +541,76 @@ async def admin_stories_and_ecosystem(request: Request):
         groups = rows_to_dicts(conn.execute("SELECT * FROM community_groups ORDER BY created_at DESC LIMIT 40").fetchall())
         civic = rows_to_dicts(conn.execute("SELECT ci.*, l.name AS location_name FROM civic_issues ci JOIN locations l ON l.id = ci.location_id ORDER BY ci.created_at DESC LIMIT 40").fetchall())
         polls = rows_to_dicts(conn.execute("SELECT * FROM polls ORDER BY created_at DESC LIMIT 40").fetchall())
-        events = rows_to_dicts(conn.execute("SELECT e.*, l.name AS location_name FROM events e JOIN locations l ON l.id = e.location_id ORDER BY e.created_at DESC LIMIT 40").fetchall())
+        events = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT e.*, l.name AS location_name, c.name AS category_name,
+                       u.username AS organizer_username, p.display_name AS organizer_display_name
+                FROM events e
+                JOIN locations l ON l.id = e.location_id
+                JOIN categories c ON c.id = e.category_id
+                JOIN users u ON u.id = e.organizer_id
+                JOIN profiles p ON p.user_id = u.id
+                ORDER BY CASE e.moderation_status
+                    WHEN 'pending' THEN 0
+                    WHEN 'changes_requested' THEN 1
+                    WHEN 'approved' THEN 2
+                    WHEN 'rejected' THEN 3
+                    ELSE 4
+                END, e.created_at DESC
+                LIMIT 60
+                """
+            ).fetchall()
+        )
         appeals = rows_to_dicts(conn.execute("SELECT a.*, u.username FROM moderation_appeals a JOIN users u ON u.id = a.user_id ORDER BY a.created_at DESC LIMIT 40").fetchall())
         return JSONResponse({"stories": stories, "groups": groups, "civic_issues": civic, "polls": polls, "events": events, "appeals": appeals})
+
+
+def _apply_event_moderation(conn, actor: dict, event_id: str, body: dict) -> dict:
+    st = str(body.get("moderation_status", "")).strip()
+    if st not in {"pending", "approved", "changes_requested", "rejected", "removed"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid event moderation status. Use pending, approved, changes_requested, rejected, or removed.",
+        )
+    notes = str(body.get("moderation_notes") or body.get("reason") or body.get("notes") or "").strip()[:1000]
+    ev = conn.execute("SELECT id, organizer_id, title FROM events WHERE id = ?", (event_id,)).fetchone()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Event not found.")
+    now = utc_now_iso()
+    conn.execute(
+        """
+        UPDATE events
+        SET moderation_status = ?, moderation_notes = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (st, notes, actor["id"], now, now, event_id),
+    )
+    _log_mod_action(conn, actor["id"], "event", event_id, f"event:{st}", notes)
+    if st in {"approved", "changes_requested", "rejected", "removed"}:
+        label_map = {
+            "approved": "Event Approved",
+            "changes_requested": "Changes Requested for Event",
+            "rejected": "Event Submission Rejected",
+            "removed": "Event Removed by Moderation",
+        }
+        create_notification(
+            conn,
+            ev["organizer_id"],
+            "moderation",
+            label_map[st],
+            notes or ev["title"][:120],
+            link_url="#events",
+        )
+    return {"ok": True, "event_id": event_id, "moderation_status": st, "moderation_notes": notes}
+
+
+async def admin_moderate_event(request: Request):
+    event_id = request.path_params["event_id"]
+    body = await request.json()
+    with db_session() as conn:
+        actor = require_role(conn, request, {"moderator", "admin"})
+        return JSONResponse(_apply_event_moderation(conn, actor, event_id, body))
 
 
 async def admin_moderate_ecosystem_item(request: Request):
@@ -567,9 +640,7 @@ async def admin_moderate_ecosystem_item(request: Request):
         elif kind == "poll":
             conn.execute("UPDATE polls SET is_removed = ? WHERE id = ?", (int(bool(body.get("is_removed", True))), item_id))
         elif kind == "event":
-            st = body.get("moderation_status", "approved")
-            if st in {"pending", "approved", "removed"}:
-                conn.execute("UPDATE events SET moderation_status = ? WHERE id = ?", (st, item_id))
+            return JSONResponse(_apply_event_moderation(conn, actor, item_id, body))
         elif kind == "appeal":
             st = body.get("status", "approved")
             notes = str(body.get("reviewer_notes", "")).strip()
@@ -617,6 +688,7 @@ admin_routes = [
     Route("/api/admin/reports", admin_list_reports, methods=["GET"]),
     Route("/api/admin/reports/{report_id}/review", admin_review_report, methods=["POST"]),
     Route("/api/admin/ecosystem", admin_stories_and_ecosystem, methods=["GET"]),
+    Route("/api/admin/events/{event_id}/moderate", admin_moderate_event, methods=["POST"]),
     Route("/api/admin/ecosystem/{kind}/{item_id}", admin_moderate_ecosystem_item, methods=["POST"]),
     Route("/api/admin/settings", admin_platform_settings, methods=["GET", "PUT"]),
     Route("/api/admin/locations", admin_manage_locations, methods=["POST"]),

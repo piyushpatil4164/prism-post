@@ -63,10 +63,10 @@ export async function apiFetch(url, options = {}) {
   return data;
 }
 
-export function uploadWithProgress(url, formData, onProgress) {
+export function uploadWithProgress(url, formData, onProgress, method = "POST") {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", url);
+    xhr.open(method, url);
     xhr.withCredentials = true;
     const csrf = getCookie("prism_csrf");
     if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);

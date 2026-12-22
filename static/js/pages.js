@@ -559,18 +559,26 @@ export async function renderCategoriesPage(container, state) {
 
 export async function renderSearchPage(container, state) {
   const f = state.searchFilters;
+  const uniqSorted = (vals) => [...new Set(vals.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const allCountries = uniqSorted(state.locations.map((l) => l.country));
+  const childCats = state.categories.filter((c) => Boolean(c.parent_id));
+
   container.innerHTML = `
     <div class="card mb-3">
       <h2 style="margin:0 0 0.75rem;font-size:1.15rem;">Search Prism Post</h2>
       <form id="search-form">
-        <div class="grid-2">
+        <div class="grid-3">
           <div class="form-group">
-            <label class="form-label">Keywords, Captions, or Usernames</label>
+            <label class="form-label">Keywords, Captions, or Places</label>
             <input class="input" id="sf-q" value="${esc(f.q || "")}" placeholder="Search news, accounts, places..." />
           </div>
           <div class="form-group">
             <label class="form-label">Hashtag</label>
             <input class="input" id="sf-tag" value="${esc(f.hashtag || "")}" placeholder="e.g., Palghar or TrafficUpdate" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">Contributor</label>
+            <input class="input" id="sf-contributor" value="${esc(f.contributor || "")}" placeholder="e.g., @ananya_palghar" />
           </div>
         </div>
         <div class="grid-4">
@@ -582,19 +590,56 @@ export async function renderSearchPage(container, state) {
             </select>
           </div>
           <div class="form-group">
-            <label class="form-label">Location</label>
-            <select class="select" id="sf-loc">
-              <option value="">All Locations</option>
-              ${state.locations.map((l) => `<option value="${esc(l.id)}" ${f.location_id === l.id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}
+            <label class="form-label">Post Type</label>
+            <select class="select" id="sf-ptype">
+              <option value="">All Types</option>
+              <option value="text" ${f.post_type === "text" ? "selected" : ""}>Text Only</option>
+              <option value="photo" ${f.post_type === "photo" ? "selected" : ""}>Photo</option>
+              <option value="video" ${f.post_type === "video" ? "selected" : ""}>Video</option>
             </select>
           </div>
           <div class="form-group">
             <label class="form-label">Category</label>
             <select class="select" id="sf-cat">
               <option value="">All Categories</option>
-              ${state.categories.map((c) => `<option value="${esc(c.id)}" ${f.category_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+              ${state.categories.filter((c) => !c.parent_id).map((c) => `<option value="${esc(c.id)}" ${f.category_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
             </select>
           </div>
+          <div class="form-group">
+            <label class="form-label">Subcategory</label>
+            <select class="select" id="sf-subcat">
+              <option value="">All Subcategories</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-4">
+          <div class="form-group">
+            <label class="form-label">Country</label>
+            <select class="select" id="sf-country">
+              <option value="">All Countries</option>
+              ${allCountries.map((cn) => `<option value="${esc(cn)}" ${f.country === cn ? "selected" : ""}>${esc(cn)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">State</label>
+            <select class="select" id="sf-state">
+              <option value="">All States</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">City / District</label>
+            <select class="select" id="sf-city">
+              <option value="">All Cities</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label class="form-label">Area / Locality</label>
+            <select class="select" id="sf-loc">
+              <option value="">All Areas</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid-3">
           <div class="form-group">
             <label class="form-label">Verification Status</label>
             <select class="select" id="sf-verif">
@@ -606,8 +651,6 @@ export async function renderSearchPage(container, state) {
               <option value="corrected" ${f.verification_status === "corrected" ? "selected" : ""}>Corrected</option>
             </select>
           </div>
-        </div>
-        <div class="grid-2">
           <div class="form-group">
             <label class="form-label">From Date</label>
             <input class="input" type="date" id="sf-date" value="${esc(f.date_from || "")}" />
@@ -626,96 +669,251 @@ export async function renderSearchPage(container, state) {
 
     <div id="search-users-box" class="mb-3"></div>
     <div id="search-ecosystem-box" class="mb-3"></div>
+    <div id="search-summary-bar" class="text-xs text-muted mb-2"></div>
     <div id="search-posts-box"></div>
+    <div id="search-load-more" class="mt-3 text-center"></div>
   `;
 
-  async function runSearch() {
+  const selCountry = container.querySelector("#sf-country");
+  const selState = container.querySelector("#sf-state");
+  const selCity = container.querySelector("#sf-city");
+  const selLoc = container.querySelector("#sf-loc");
+  const selCat = container.querySelector("#sf-cat");
+  const selSubcat = container.querySelector("#sf-subcat");
+
+  function syncSubcategoryOptions(selectedVal) {
+    const parentCat = selCat.value;
+    const opts = childCats.filter((c) => !parentCat || c.parent_id === parentCat);
+    const civicIssueSubs = (!parentCat || parentCat === "cat-issues")
+      ? [
+          { val: "damaged_roads", label: "Civic: Damaged Roads" },
+          { val: "water_supply", label: "Civic: Water Supply" },
+          { val: "electricity", label: "Civic: Electricity" },
+          { val: "garbage", label: "Civic: Garbage" },
+          { val: "drainage", label: "Civic: Drainage" },
+          { val: "streetlights", label: "Civic: Streetlights" },
+        ]
+      : [];
+    selSubcat.innerHTML = `<option value="">All Subcategories</option>` +
+      opts.map((c) => `<option value="${esc(c.slug)}" ${selectedVal === c.slug || selectedVal === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("") +
+      civicIssueSubs.map((s) => `<option value="${esc(s.val)}" ${selectedVal === s.val ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+  }
+
+  function syncLocationCascade(desiredState, desiredCity, desiredLoc) {
+    const cVal = selCountry.value;
+    const byCountry = cVal ? state.locations.filter((l) => l.country === cVal) : state.locations;
+    const states = uniqSorted(byCountry.map((l) => l.state));
+    selState.innerHTML = `<option value="">All States</option>` +
+      states.map((st) => `<option value="${esc(st)}" ${desiredState === st ? "selected" : ""}>${esc(st)}</option>`).join("");
+
+    const sVal = selState.value;
+    const byState = sVal ? byCountry.filter((l) => l.state === sVal) : byCountry;
+    const cities = uniqSorted(byState.map((l) => l.district || (l.area_type === "city" ? l.name : "")));
+    selCity.innerHTML = `<option value="">All Cities</option>` +
+      cities.map((ct) => `<option value="${esc(ct)}" ${desiredCity === ct ? "selected" : ""}>${esc(ct)}</option>`).join("");
+
+    const ctVal = selCity.value;
+    const byCity = ctVal
+      ? byState.filter((l) => l.district === ctVal || l.name === ctVal)
+      : byState;
+    selLoc.innerHTML = `<option value="">All Areas</option>` +
+      byCity.map((l) => `<option value="${esc(l.id)}" ${desiredLoc === l.id ? "selected" : ""}>${esc(l.name)}</option>`).join("");
+  }
+
+  syncSubcategoryOptions(f.subcategory || "");
+  syncLocationCascade(f.state || "", f.city || "", f.location_id || "");
+
+  selCat.onchange = () => syncSubcategoryOptions("");
+  selCountry.onchange = () => syncLocationCascade("", "", "");
+  selState.onchange = () => syncLocationCascade(selState.value, "", "");
+  selCity.onchange = () => syncLocationCascade(selState.value, selCity.value, "");
+
+  let searchOffset = 0;
+  const pageLimit = 20;
+
+  async function runSearch(append = false) {
+    if (!append) searchOffset = 0;
     const q = container.querySelector("#sf-q").value.trim();
     const tag = container.querySelector("#sf-tag").value.trim().replace(/^#/, "");
+    const contributor = container.querySelector("#sf-contributor").value.trim().replace(/^@/, "");
     const sort = container.querySelector("#sf-sort").value;
-    const loc = container.querySelector("#sf-loc").value;
-    const cat = container.querySelector("#sf-cat").value;
+    const post_type = container.querySelector("#sf-ptype").value;
+    const country = selCountry.value;
+    const st = selState.value;
+    const city = selCity.value;
+    const loc = selLoc.value;
+    const cat = selCat.value;
+    const subcat = selSubcat.value;
     const verif = container.querySelector("#sf-verif").value;
     const df = container.querySelector("#sf-date").value;
     const dt = container.querySelector("#sf-date-to").value;
-    state.searchFilters = { q, hashtag: tag, feed: sort, location_id: loc, category_id: cat, verification_status: verif, date_from: df, date_to: dt };
 
-    const params = new URLSearchParams({ feed: sort, limit: "25" });
+    if (df && dt && df > dt) {
+      showToast("From Date cannot be later than To Date.", "error");
+      return;
+    }
+
+    state.searchFilters = {
+      q,
+      hashtag: tag,
+      contributor,
+      feed: sort,
+      post_type,
+      country,
+      state: st,
+      city,
+      location_id: loc,
+      category_id: cat,
+      subcategory: subcat,
+      verification_status: verif,
+      date_from: df,
+      date_to: dt,
+    };
+
+    const params = new URLSearchParams({ feed: sort, sort, limit: String(pageLimit), offset: String(searchOffset) });
     if (q) params.set("q", q);
     if (tag) params.set("hashtag", tag);
+    if (contributor) params.set("contributor", contributor);
+    if (post_type) params.set("post_type", post_type);
+    if (country) params.set("country", country);
+    if (st) params.set("state", st);
+    if (city) params.set("city", city);
     if (loc) params.set("location_id", loc);
     if (cat) params.set("category_id", cat);
+    if (subcat) params.set("subcategory", subcat);
     if (verif) params.set("verification_status", verif);
     if (df) params.set("date_from", df);
     if (dt) params.set("date_to", dt);
 
+    const hasAnyFilter = Boolean(q || tag || contributor || post_type || country || st || city || loc || cat || subcat || verif || df || dt);
+    const ecoParams = new URLSearchParams({ sort });
+    if (q) ecoParams.set("q", q);
+    if (country) ecoParams.set("country", country);
+    if (st) ecoParams.set("state", st);
+    if (city) ecoParams.set("city", city);
+    if (loc) ecoParams.set("location_id", loc);
+    if (cat) ecoParams.set("category_id", cat);
+    if (subcat) ecoParams.set("subcategory", subcat);
+    if (verif) ecoParams.set("verification_status", verif);
+    if (post_type) ecoParams.set("post_type", post_type);
+    if (df) ecoParams.set("date_from", df);
+    if (dt) ecoParams.set("date_to", dt);
+
+    const userQuery = contributor || q;
+    const userParams = new URLSearchParams({ limit: "6" });
+    if (userQuery) userParams.set("q", userQuery);
+    if (country) userParams.set("country", country);
+    if (st) userParams.set("state", st);
+    if (city) userParams.set("city", city);
+    if (loc) userParams.set("location_id", loc);
+    const shouldFetchUsers = Boolean(userQuery || country || st || city || loc);
+
     const [postsRes, usersRes, ecoRes] = await Promise.all([
       apiFetch(`/api/posts?${params.toString()}`),
-      q ? apiFetch(`/api/users/search?q=${encodeURIComponent(q)}&limit=6`) : Promise.resolve({ users: [] }),
-      q ? apiFetch(`/api/search/all?q=${encodeURIComponent(q)}`) : Promise.resolve({ stories: [], civic_issues: [], groups: [], events: [] }),
+      append ? Promise.resolve(null) : (shouldFetchUsers ? apiFetch(`/api/users/search?${userParams.toString()}`) : Promise.resolve({ users: [] })),
+      append ? Promise.resolve(null) : (hasAnyFilter ? apiFetch(`/api/search/all?${ecoParams.toString()}`) : Promise.resolve({ stories: [], civic_issues: [], groups: [], events: [] })),
     ]);
 
-    const ecoBox = container.querySelector("#search-ecosystem-box");
-    const ecoCount = (ecoRes.stories?.length || 0) + (ecoRes.civic_issues?.length || 0) + (ecoRes.groups?.length || 0) + (ecoRes.events?.length || 0);
-    if (ecoCount > 0) {
-      ecoBox.innerHTML = `
-        <div class="card">
-          <h3 style="margin:0 0 0.6rem;font-size:0.95rem;">Matching Stories, Civic Issues, Groups &amp; Events</h3>
-          <div class="chip-cloud">
-            ${(ecoRes.stories || []).map((s) => `<a href="#stories/${esc(s.id)}" class="chip">Live Story: ${esc(s.title.slice(0, 42))}</a>`).join("")}
-            ${(ecoRes.civic_issues || []).map((c) => `<a href="#civic/${esc(c.id)}" class="chip">Civic Watch: ${esc(c.title.slice(0, 42))}</a>`).join("")}
-            ${(ecoRes.groups || []).map((g) => `<a href="#groups/${esc(g.id)}" class="chip">Group: ${esc(g.name)}</a>`).join("")}
-            ${(ecoRes.events || []).map((e) => `<a href="#events" class="chip">Event: ${esc(e.title.slice(0, 42))}</a>`).join("")}
+    if (!append && ecoRes) {
+      const ecoBox = container.querySelector("#search-ecosystem-box");
+      const ecoCount = (ecoRes.stories?.length || 0) + (ecoRes.civic_issues?.length || 0) + (ecoRes.groups?.length || 0) + (ecoRes.events?.length || 0);
+      if (ecoCount > 0) {
+        ecoBox.innerHTML = `
+          <div class="card">
+            <h3 style="margin:0 0 0.6rem;font-size:0.95rem;">Matching Stories, Civic Issues, Groups &amp; Approved Events</h3>
+            <div class="chip-cloud">
+              ${(ecoRes.stories || []).map((s) => `<a href="#stories/${esc(s.id)}" class="chip">Live Story: ${esc(s.title.slice(0, 42))}</a>`).join("")}
+              ${(ecoRes.civic_issues || []).map((c) => `<a href="#civic/${esc(c.id)}" class="chip">Civic Watch: ${esc(c.title.slice(0, 42))}</a>`).join("")}
+              ${(ecoRes.groups || []).map((g) => `<a href="#groups/${esc(g.id)}" class="chip">Group: ${esc(g.name)}</a>`).join("")}
+              ${(ecoRes.events || []).map((e) => `<a href="#events" class="chip">Event: ${esc(e.title.slice(0, 42))}</a>`).join("")}
+            </div>
           </div>
-        </div>
-      `;
-    } else {
-      ecoBox.innerHTML = "";
+        `;
+      } else {
+        ecoBox.innerHTML = "";
+      }
     }
 
-    const usersBox = container.querySelector("#search-users-box");
-    if (usersRes.users.length > 0) {
-      usersBox.innerHTML = `
-        <div class="card">
-          <h3 style="margin:0 0 0.6rem;font-size:0.95rem;">Matching Accounts</h3>
-          <div class="grid-2">
-            ${usersRes.users.map((u) => `
-              <div class="flex-between card" style="padding:0.65rem;">
-                <a href="#profile/${esc(u.username)}" class="flex-center">
-                  ${avatarHtml(u, "avatar-sm")}
-                  <div>
-                    <strong class="text-sm">${esc(u.display_name)}</strong>
-                    <div class="text-xs text-muted">@${esc(u.username)} &middot; ${u.followers_count} followers</div>
-                  </div>
-                </a>
-                <a href="#profile/${esc(u.username)}" class="btn btn-outline btn-xs">View</a>
-              </div>
-            `).join("")}
+    if (!append && usersRes) {
+      const usersBox = container.querySelector("#search-users-box");
+      if (usersRes.users.length > 0) {
+        usersBox.innerHTML = `
+          <div class="card">
+            <h3 style="margin:0 0 0.6rem;font-size:0.95rem;">Matching Contributors &amp; Accounts</h3>
+            <div class="grid-2">
+              ${usersRes.users.map((u) => `
+                <div class="flex-between card" style="padding:0.65rem;">
+                  <a href="#profile/${esc(u.username)}" class="flex-center">
+                    ${avatarHtml(u, "avatar-sm")}
+                    <div>
+                      <strong class="text-sm">${esc(u.display_name)}</strong>
+                      <div class="text-xs text-muted">@${esc(u.username)} &middot; ${u.followers_count} followers</div>
+                    </div>
+                  </a>
+                  <a href="#profile/${esc(u.username)}" class="btn btn-outline btn-xs">View</a>
+                </div>
+              `).join("")}
+            </div>
           </div>
-        </div>
-      `;
-    } else {
-      usersBox.innerHTML = "";
+        `;
+      } else {
+        usersBox.innerHTML = "";
+      }
     }
 
     const postsBox = container.querySelector("#search-posts-box");
-    if (postsRes.posts.length === 0) {
+    const summaryBar = container.querySelector("#search-summary-bar");
+    const moreBox = container.querySelector("#search-load-more");
+
+    if (!append) {
+      postsBox.innerHTML = "";
+    }
+    if (!append && postsRes.posts.length === 0) {
+      summaryBar.textContent = "0 matching posts";
       postsBox.innerHTML = `<div class="card text-sm text-muted">No matching posts found.</div>`;
     } else {
-      postsBox.innerHTML = postsRes.posts.map((p) => renderPostCard(p, state)).join("");
-      bindPostInteractions(postsBox, state, runSearch);
+      postsBox.insertAdjacentHTML("beforeend", postsRes.posts.map((p) => renderPostCard(p, state)).join(""));
+      bindPostInteractions(postsBox, state, () => runSearch(false));
+      const shownCount = postsBox.querySelectorAll(".post-card").length;
+      const totalCount = postsRes.total ?? shownCount;
+      summaryBar.textContent = `Showing ${shownCount} of ${totalCount} matching post${totalCount === 1 ? "" : "s"}`;
+    }
+
+    if (postsRes.has_more) {
+      moreBox.innerHTML = `<button class="btn btn-outline" id="search-more-btn">Load More Results</button>`;
+      moreBox.querySelector("#search-more-btn").onclick = () => {
+        searchOffset += pageLimit;
+        runSearch(true);
+      };
+    } else {
+      moreBox.innerHTML = "";
     }
   }
 
   container.querySelector("#search-form").onsubmit = (e) => {
     e.preventDefault();
-    runSearch();
+    runSearch(false);
   };
   container.querySelector("#sf-reset").onclick = () => {
-    state.searchFilters = { q: "", hashtag: "", feed: "latest", location_id: "", category_id: "", date_from: "" };
+    state.searchFilters = {
+      q: "",
+      hashtag: "",
+      contributor: "",
+      feed: "latest",
+      post_type: "",
+      country: "",
+      state: "",
+      city: "",
+      location_id: "",
+      category_id: "",
+      subcategory: "",
+      verification_status: "",
+      date_from: "",
+      date_to: "",
+    };
     renderSearchPage(container, state);
   };
-  await runSearch();
+  await runSearch(false);
 }
 
 export async function renderNotificationsPage(container, state, refreshShell) {
@@ -1176,7 +1374,7 @@ export async function renderAdminPage(container, state) {
         <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Users / Posts</div><strong style="font-size:1.15rem;">${s.total_users} / ${s.total_posts}</strong></div>
         <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Pending Reports / Evidence</div><strong style="font-size:1.15rem;color:var(--danger);">${s.pending_reports} / ${s.pending_evidence || 0}</strong></div>
         <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Stories / Open Civic</div><strong style="font-size:1.15rem;">${s.developing_stories || 0} / ${s.open_civic_issues || 0}</strong></div>
-        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Groups / Events / Polls</div><strong style="font-size:1.15rem;">${s.total_groups || 0} / ${s.total_events || 0} / ${s.total_polls || 0}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Groups / Events (${s.pending_events || 0} pending) / Polls</div><strong style="font-size:1.15rem;">${s.total_groups || 0} / ${s.total_events || 0} / ${s.total_polls || 0}</strong></div>
       </div>
     </div>
 
@@ -1184,7 +1382,7 @@ export async function renderAdminPage(container, state) {
       <button class="tab-btn ${activeTab === "posts" ? "active" : ""}" data-admtab="posts">Posts &amp; Verification</button>
       <button class="tab-btn ${activeTab === "evidence" ? "active" : ""}" data-admtab="evidence">Evidence &amp; Corrections (${s.pending_evidence || 0})</button>
       <button class="tab-btn ${activeTab === "reports" ? "active" : ""}" data-admtab="reports">Reports (${s.pending_reports})</button>
-      <button class="tab-btn ${activeTab === "ecosystem" ? "active" : ""}" data-admtab="ecosystem">Stories, Civic, Groups &amp; Appeals</button>
+      <button class="tab-btn ${activeTab === "ecosystem" ? "active" : ""}" data-admtab="ecosystem">Stories, Civic, Events (${s.pending_events || 0}) &amp; Appeals</button>
       <button class="tab-btn ${activeTab === "users" ? "active" : ""}" data-admtab="users">Users &amp; Badges</button>
       <button class="tab-btn ${activeTab === "analytics" ? "active" : ""}" data-admtab="analytics">Analytics &amp; Config</button>
       ${state.user.role === "admin" ? `<button class="tab-btn ${activeTab === "coverage" ? "active" : ""}" data-admtab="coverage">Locations &amp; Categories</button>` : ""}
@@ -1278,7 +1476,36 @@ export async function renderAdminPage(container, state) {
       };
     });
   } else if (activeTab === "ecosystem") {
+    const evtBadge = (st) => {
+      if (st === "approved") return "verified";
+      if (st === "rejected" || st === "removed") return "disputed";
+      if (st === "changes_requested") return "community_submitted";
+      return "under_review";
+    };
     body.innerHTML = `
+      <div class="card mb-3">
+        <h3 style="margin:0 0 0.65rem;font-size:1rem;">Event Moderation Queue (${ecoRes.events.length})</h3>
+        ${ecoRes.events.map((ev) => `
+          <div class="comment-item">
+            <div class="flex-between flex-wrap mb-1">
+              <div>
+                <strong>${esc(ev.title)}</strong>
+                <span class="badge badge-${evtBadge(ev.moderation_status)}">${esc((ev.moderation_status || "pending").replace("_", " "))}</span>
+                <div class="text-xs text-muted">By @${esc(ev.organizer_username || "user")} &middot; ${esc(ev.location_name)} &middot; ${new Date(ev.starts_at).toLocaleString()}</div>
+              </div>
+            </div>
+            ${ev.description ? `<p class="text-xs text-secondary mt-1 mb-1">${esc(ev.description.slice(0, 180))}</p>` : ""}
+            ${ev.moderation_notes ? `<div class="text-xs mb-1" style="color:var(--brand-violet);">Moderator note: ${esc(ev.moderation_notes)}</div>` : ""}
+            <div class="flex gap-2 flex-wrap mt-1">
+              <input class="input" style="flex:1;min-width:180px;padding:0.3rem 0.55rem;font-size:0.8rem;" placeholder="Optional moderator notes / requested changes..." data-evt-notes="${esc(ev.id)}" value="${esc(ev.moderation_notes || "")}" />
+              <button class="btn btn-teal btn-xs" data-evt-mod="${esc(ev.id)}" data-st="approved">Approve</button>
+              <button class="btn btn-outline btn-xs" data-evt-mod="${esc(ev.id)}" data-st="changes_requested">Request Changes</button>
+              <button class="btn btn-outline btn-xs" data-evt-mod="${esc(ev.id)}" data-st="rejected">Reject</button>
+              <button class="btn btn-danger btn-xs" data-evt-mod="${esc(ev.id)}" data-st="removed">Remove</button>
+            </div>
+          </div>
+        `).join("") || `<span class="text-xs text-muted">No events submitted yet.</span>`}
+      </div>
       <div class="grid-2">
         <div class="card">
           <h3 style="margin:0 0 0.65rem;font-size:1rem;">Live Stories (${ecoRes.stories.length})</h3>
@@ -1293,7 +1520,7 @@ export async function renderAdminPage(container, state) {
           `).join("") || `<span class="text-xs text-muted">None.</span>`}
         </div>
         <div class="card">
-          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Civic Watch, Groups, Polls, Events &amp; Appeals</h3>
+          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Civic Watch &amp; Appeals</h3>
           ${ecoRes.civic_issues.map((c) => `
             <div class="flex-between mb-2">
               <span class="text-xs">Civic: <strong>${esc(c.title)}</strong> (${esc(c.status)})</span>
@@ -1312,6 +1539,23 @@ export async function renderAdminPage(container, state) {
         </div>
       </div>
     `;
+    body.querySelectorAll("[data-evt-mod]").forEach((b) => {
+      b.onclick = async () => {
+        const eid = b.dataset.evtMod;
+        const notesInput = body.querySelector(`[data-evt-notes="${eid}"]`);
+        const moderation_notes = notesInput ? notesInput.value.trim() : "";
+        try {
+          await apiFetch(`/api/admin/events/${eid}/moderate`, {
+            method: "POST",
+            body: { moderation_status: b.dataset.st, moderation_notes },
+          });
+          showToast(`Event marked ${b.dataset.st.replace("_", " ")}`, "success");
+          renderAdminPage(container, state);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    });
     body.querySelectorAll("[data-eco-act]").forEach((b) => {
       b.onclick = async () => {
         await apiFetch(`/api/admin/ecosystem/${b.dataset.ecoAct}/${b.dataset.id}`, { method: "POST", body: JSON.parse(b.dataset.body) });

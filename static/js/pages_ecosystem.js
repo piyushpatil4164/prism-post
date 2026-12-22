@@ -1012,6 +1012,58 @@ export async function renderEventsAndPollsPage(container, state) {
 
   const body = container.querySelector("#ep-body");
   if (activeTab === "events") {
+    const myEvents = (evRes.my_events || []).filter((e) => e.moderation_status !== "approved");
+    const statusBadge = (st) => {
+      if (st === "approved") return `<span class="badge badge-verified">Approved</span>`;
+      if (st === "changes_requested") return `<span class="badge badge-community_submitted">Changes Requested</span>`;
+      if (st === "rejected") return `<span class="badge badge-disputed">Rejected</span>`;
+      return `<span class="badge badge-under_review">Pending Approval</span>`;
+    };
+    const openEventFormModal = (existingEvt = null) => {
+      const canDirect = Boolean(state.user && (state.user.is_trusted_contributor || ["moderator", "admin"].includes(state.user.role)));
+      const startsVal = existingEvt?.starts_at ? existingEvt.starts_at.slice(0, 16) : "";
+      const m = openModal(`
+        <div class="flex-between mb-3">
+          <strong>${existingEvt ? "Edit & Resubmit Event" : "Create Local Event"}</strong>
+          <button class="btn btn-ghost btn-sm" id="ne-close">Close</button>
+        </div>
+        <p class="text-xs text-muted mb-2">${canDirect
+          ? "Trusted contributors and moderators can publish events directly."
+          : "Submitted events require moderator approval before becoming publicly visible."}</p>
+        <form id="ne-form">
+          <div class="form-group"><label class="form-label">Event Title</label><input class="input" name="title" value="${esc(existingEvt?.title || "")}" required maxlength="200" /></div>
+          <div class="grid-2">
+            <div class="form-group"><label class="form-label">Category</label><select class="select" name="category_id">${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === (existingEvt?.category_id || "cat-events") ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></div>
+            <div class="form-group"><label class="form-label">Location</label><select class="select" name="location_id">${state.locations.map((l) => `<option value="${esc(l.id)}" ${l.id === existingEvt?.location_id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select></div>
+          </div>
+          <div class="grid-2">
+            <div class="form-group"><label class="form-label">Venue / Address</label><input class="input" name="location_label" value="${esc(existingEvt?.location_label || "")}" /></div>
+            <div class="form-group"><label class="form-label">Date &amp; Time</label><input class="input" type="datetime-local" name="starts_at" value="${esc(startsVal)}" required /></div>
+          </div>
+          <div class="form-group"><label class="form-label">Description</label><textarea class="textarea" name="description" required>${esc(existingEvt?.description || "")}</textarea></div>
+          <div class="form-group"><label class="form-label">Event Photo (Optional)</label><input class="input" type="file" name="media" accept="image/*" /></div>
+          <button class="btn btn-primary" type="submit">${existingEvt ? "Save & Resubmit" : (canDirect ? "Publish Event" : "Submit Event for Approval")}</button>
+        </form>
+      `);
+      m.querySelector("#ne-close").onclick = closeModal;
+      m.querySelector("#ne-form").onsubmit = async (ev) => {
+        ev.preventDefault();
+        try {
+          const url = existingEvt ? `/api/events/${existingEvt.id}` : "/api/events";
+          const method = existingEvt ? "PUT" : "POST";
+          const res = await uploadWithProgress(url, new FormData(ev.target), null, method);
+          closeModal();
+          showToast(
+            res?.moderation_status === "approved"
+              ? "Event published to Events Around You!"
+              : "Event submitted for moderator approval!",
+            "success"
+          );
+          renderEventsAndPollsPage(container, state);
+        } catch (err) { showToast(err.message, "error"); }
+      };
+    };
+
     body.innerHTML = `
       <div class="card mb-3 flex-between flex-wrap">
         <div>
@@ -1020,13 +1072,34 @@ export async function renderEventsAndPollsPage(container, state) {
         </div>
         ${state.user ? `<button class="btn btn-primary btn-sm" id="new-evt-btn">+ Add Event</button>` : ""}
       </div>
+      ${myEvents.length ? `
+        <div class="card mb-3">
+          <h3 style="margin:0 0 0.6rem;font-size:0.98rem;">Your Event Submissions</h3>
+          ${myEvents.map((me) => `
+            <div class="comment-item">
+              <div class="flex-between flex-wrap">
+                <div>
+                  <strong>${esc(me.title)}</strong>
+                  ${statusBadge(me.moderation_status)}
+                  <div class="text-xs text-muted">${esc(me.location_label || me.location_name)} &middot; ${new Date(me.starts_at).toLocaleString()}</div>
+                  ${me.moderation_notes ? `<div class="text-xs mt-1" style="color:var(--brand-violet);">Moderator note: ${esc(me.moderation_notes)}</div>` : ""}
+                </div>
+                ${["pending", "changes_requested"].includes(me.moderation_status) ? `<button class="btn btn-outline btn-xs" data-evt-edit="${esc(me.id)}">Edit &amp; Resubmit</button>` : ""}
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
       <div class="grid-2">
         ${evRes.events.map((e) => `
           <div class="card">
             ${e.media_url ? `<img src="${esc(e.media_url)}" alt="${esc(e.title)}" style="width:100%;height:170px;object-fit:cover;border-radius:10px;margin-bottom:0.65rem;" />` : ""}
-            <div class="flex-between mb-1">
+            <div class="flex-between mb-1 flex-wrap">
               <span class="badge badge-loc">${esc(e.location_label || e.location_name)}</span>
-              <span class="badge" style="background:${esc(e.category_color)}20;color:${esc(e.category_color)}">${esc(e.category_name)}</span>
+              <div class="flex gap-1">
+                <span class="badge badge-verified">Approved</span>
+                <span class="badge" style="background:${esc(e.category_color)}20;color:${esc(e.category_color)}">${esc(e.category_name)}</span>
+              </div>
             </div>
             <h3 style="margin:0.2rem 0;font-size:1.02rem;">${esc(e.title)}</h3>
             <div class="text-xs fw-600 mb-1" style="color:var(--brand-violet);">${new Date(e.starts_at).toLocaleString()}</div>
@@ -1039,9 +1112,15 @@ export async function renderEventsAndPollsPage(container, state) {
               </div>
             </div>
           </div>
-        `).join("") || `<div class="card text-sm text-muted">No upcoming events yet.</div>`}
+        `).join("") || `<div class="card text-sm text-muted">No upcoming approved events yet.</div>`}
       </div>
     `;
+    body.querySelectorAll("[data-evt-edit]").forEach((b) => {
+      b.onclick = () => {
+        const targetEvt = (evRes.my_events || []).find((x) => x.id === b.dataset.evtEdit);
+        if (targetEvt) openEventFormModal(targetEvt);
+      };
+    });
     body.querySelectorAll("[data-evt-int]").forEach((b) => {
       b.onclick = async () => {
         if (!state.user) return openAuthModal(state, () => renderEventsAndPollsPage(container, state));
@@ -1058,35 +1137,7 @@ export async function renderEventsAndPollsPage(container, state) {
     });
     const neBtn = body.querySelector("#new-evt-btn");
     if (neBtn) {
-      neBtn.onclick = () => {
-        const m = openModal(`
-          <div class="flex-between mb-3"><strong>Create Local Event</strong><button class="btn btn-ghost btn-sm" id="ne-close">Close</button></div>
-          <form id="ne-form">
-            <div class="form-group"><label class="form-label">Event Title</label><input class="input" name="title" required maxlength="200" /></div>
-            <div class="grid-2">
-              <div class="form-group"><label class="form-label">Category</label><select class="select" name="category_id">${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === "cat-events" ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></div>
-              <div class="form-group"><label class="form-label">Location</label><select class="select" name="location_id">${state.locations.map((l) => `<option value="${esc(l.id)}">${esc(l.name)}</option>`).join("")}</select></div>
-            </div>
-            <div class="grid-2">
-              <div class="form-group"><label class="form-label">Venue / Address</label><input class="input" name="location_label" /></div>
-              <div class="form-group"><label class="form-label">Date &amp; Time</label><input class="input" type="datetime-local" name="starts_at" required /></div>
-            </div>
-            <div class="form-group"><label class="form-label">Description</label><textarea class="textarea" name="description" required></textarea></div>
-            <div class="form-group"><label class="form-label">Event Photo (Optional)</label><input class="input" type="file" name="media" accept="image/*" /></div>
-            <button class="btn btn-primary" type="submit">Publish Event</button>
-          </form>
-        `);
-        m.querySelector("#ne-close").onclick = closeModal;
-        m.querySelector("#ne-form").onsubmit = async (ev) => {
-          ev.preventDefault();
-          try {
-            await uploadWithProgress("/api/events", new FormData(ev.target));
-            closeModal();
-            showToast("Event published!", "success");
-            renderEventsAndPollsPage(container, state);
-          } catch (err) { showToast(err.message, "error"); }
-        };
-      };
+      neBtn.onclick = () => openEventFormModal(null);
     }
   } else {
     body.innerHTML = `

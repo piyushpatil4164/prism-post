@@ -9,21 +9,24 @@ from app.config import settings
 from app.database import db_session, new_id, rows_to_dicts
 from app.security import get_current_user, require_user, utc_now_iso
 from app.utils import (
+    VALID_VERIFICATION_STATUSES,
+    apply_location_filters,
     create_notification,
     enrich_posts,
+    expand_category_ids,
+    expand_location_ids,
     extract_hashtags,
     haversine_km,
+    normalize_post_type,
+    parse_int_query,
     save_uploaded_media,
+    validate_date_range,
 )
 
 
 def _expand_location_ids(conn: Any, location_id: str) -> list[str]:
-    """Return location_id plus any child areas/towns/talukas so district/city feeds include sub-areas."""
-    ids = [location_id]
-    children = conn.execute("SELECT id FROM locations WHERE parent_id = ? AND is_active = 1", (location_id,)).fetchall()
-    for c in children:
-        ids.append(c["id"])
-    return ids
+    """Return location_id plus all active descendant areas/towns/talukas."""
+    return expand_location_ids(conn, location_id)
 
 
 async def list_locations(request: Request):
@@ -163,17 +166,30 @@ _BASE_POST_SELECT = """
 
 async def list_posts(request: Request):
     qp = request.query_params
-    feed = qp.get("feed", "for_you")
+    feed = qp.get("feed", "for_you").strip()
+    sort = qp.get("sort", "").strip().lower()
+    if feed and feed not in {"for_you", "following", "my_locations", "nearby", "trending", "latest"}:
+        raise HTTPException(status_code=400, detail="Invalid feed value.")
+    if sort and sort not in {"latest", "trending", "popular"}:
+        raise HTTPException(status_code=400, detail="Invalid sort value.")
+
     location_id = qp.get("location_id", "").strip()
+    country = qp.get("country", "").strip()
+    state = qp.get("state", "").strip()
+    city = qp.get("city", "").strip()
+    area = qp.get("area", "").strip()
     category_id = qp.get("category_id", "").strip()
+    subcategory = qp.get("subcategory", "").strip()
+    contributor = (qp.get("contributor") or qp.get("author") or qp.get("username") or "").strip().lstrip("@")
     hashtag = qp.get("hashtag", "").strip().lstrip("#").lower()
     q = qp.get("q", "").strip()
     verification_status = qp.get("verification_status", "").strip()
-    media_type = qp.get("media_type", "").strip()
-    date_from = qp.get("date_from", "").strip()
-    date_to = qp.get("date_to", "").strip()
-    limit = min(max(int(qp.get("limit", "20")), 1), 50)
-    offset = max(int(qp.get("offset", "0")), 0)
+    if verification_status and verification_status not in VALID_VERIFICATION_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid verification_status filter.")
+    norm_media_type = normalize_post_type(qp.get("post_type", ""), qp.get("media_type", ""))
+    date_from, date_to = validate_date_range(qp.get("date_from"), qp.get("date_to"))
+    limit = parse_int_query(qp.get("limit"), "limit", 20, 1, 50)
+    offset = parse_int_query(qp.get("offset"), "offset", 0, 0, 100000)
 
     with db_session() as conn:
         viewer = get_current_user(conn, request)
@@ -198,23 +214,47 @@ async def list_posts(request: Request):
         else:
             where.append("ps.visibility = 'public'")
 
-        if location_id:
-            loc_ids = _expand_location_ids(conn, location_id)
-            placeholders = ",".join("?" for _ in loc_ids)
-            where.append(f"ps.location_id IN ({placeholders})")
-            params.extend(loc_ids)
+        apply_location_filters(
+            conn,
+            where,
+            params,
+            loc_col="ps.location_id",
+            label_col="ps.location_label",
+            loc_alias="l",
+            location_id=location_id,
+            country=country,
+            state=state,
+            city=city,
+            area=area,
+        )
 
         if category_id:
-            where.append("ps.category_id = ?")
-            params.append(category_id)
+            cat_ids = expand_category_ids(conn, category_id)
+            c_ph = ",".join("?" for _ in cat_ids)
+            where.append(f"ps.category_id IN ({c_ph})")
+            params.extend(cat_ids)
 
-        if verification_status in {"community_submitted", "under_review", "verified", "disputed", "corrected"}:
+        if subcategory:
+            where.append(
+                """(LOWER(ps.subcategory) = LOWER(?)
+                    OR ps.category_id IN (SELECT id FROM categories WHERE LOWER(id) = LOWER(?) OR LOWER(slug) = LOWER(?) OR LOWER(name) = LOWER(?)))"""
+            )
+            params.extend([subcategory, subcategory, subcategory, subcategory])
+
+        if contributor:
+            like_c = f"%{contributor}%"
+            where.append("ps.is_anonymous = 0 AND (LOWER(u.username) = LOWER(?) OR u.username LIKE ? OR pr.display_name LIKE ?)")
+            params.extend([contributor, like_c, like_c])
+
+        if verification_status:
             where.append("ps.verification_status = ?")
             params.append(verification_status)
 
-        if media_type in {"image", "video"}:
+        if norm_media_type == "text":
+            where.append("NOT EXISTS(SELECT 1 FROM post_media pm WHERE pm.post_id = ps.id)")
+        elif norm_media_type in {"image", "video"}:
             where.append("EXISTS(SELECT 1 FROM post_media pm WHERE pm.post_id = ps.id AND pm.media_type = ?)")
-            params.append(media_type)
+            params.append(norm_media_type)
 
         if hashtag:
             where.append(
@@ -225,27 +265,30 @@ async def list_posts(request: Request):
 
         if date_from:
             where.append("ps.created_at >= ?")
-            params.append(date_from)
+            params.append(f"{date_from}T00:00:00Z" if len(date_from) == 10 else date_from)
         if date_to:
             where.append("ps.created_at <= ?")
             params.append(f"{date_to}T23:59:59Z" if len(date_to) == 10 else date_to)
 
         if q:
             like_q = f"%{q}%"
+            like_tag = f"%{q.lstrip('#')}%"
             where.append(
                 """(ps.caption LIKE ? OR ps.description LIKE ? OR ps.location_label LIKE ?
-                    OR l.name LIKE ? OR c.name LIKE ?
+                    OR ps.subcategory LIKE ?
+                    OR l.name LIKE ? OR l.district LIKE ? OR l.state LIKE ? OR l.country LIKE ?
+                    OR c.name LIKE ?
                     OR (ps.is_anonymous = 0 AND (u.username LIKE ? OR pr.display_name LIKE ?))
                     OR EXISTS(SELECT 1 FROM post_hashtags ph JOIN hashtags h ON h.id = ph.hashtag_id
                               WHERE ph.post_id = ps.id AND h.tag LIKE ?))"""
             )
-            params.extend([like_q] * 8)
+            params.extend([like_q, like_q, like_q, like_q, like_q, like_q, like_q, like_q, like_q, like_q, like_q, like_tag])
 
         order_params: list[Any] = []
         order_clause = "ps.is_breaking DESC, ps.created_at DESC"
         if feed == "following":
             if not viewer_id:
-                return JSONResponse({"posts": [], "has_more": False})
+                return JSONResponse({"posts": [], "has_more": False, "total": 0})
             where.append(
                 """(ps.is_anonymous = 0 AND EXISTS(SELECT 1 FROM followers f WHERE f.follower_id = ? AND f.following_id = ps.author_id))"""
             )
@@ -253,7 +296,7 @@ async def list_posts(request: Request):
             order_clause = "ps.created_at DESC"
         elif feed == "my_locations":
             if not viewer_id:
-                return JSONResponse({"posts": [], "has_more": False})
+                return JSONResponse({"posts": [], "has_more": False, "total": 0})
             where.append(
                 """EXISTS(SELECT 1 FROM location_follows lf WHERE lf.user_id = ? AND (lf.location_id = ps.location_id OR lf.location_id = l.parent_id))"""
             )
@@ -299,12 +342,32 @@ async def list_posts(request: Request):
             else:
                 order_clause = "ps.is_breaking DESC, l.is_primary_coverage DESC, (ps.likes_count + ps.comments_count * 2) DESC, ps.created_at DESC"
 
-        sql = f"{_BASE_POST_SELECT} WHERE {' AND '.join(where)} ORDER BY {order_clause} LIMIT ? OFFSET ?"
-        params.extend([*order_params, limit + 1, offset])
-        rows = conn.execute(sql, params).fetchall()
+        if sort == "latest":
+            order_clause = "ps.created_at DESC"
+            order_params = []
+        elif sort in {"popular", "trending"}:
+            order_clause = "(ps.likes_count * 2 + ps.comments_count * 3 + ps.shares_count * 4) DESC, ps.created_at DESC"
+            order_params = []
+
+        where_sql = " AND ".join(where)
+        total = conn.execute(
+            f"""
+            SELECT COUNT(*) AS c
+            FROM posts ps
+            JOIN users u ON u.id = ps.author_id
+            JOIN profiles pr ON pr.user_id = u.id
+            JOIN categories c ON c.id = ps.category_id
+            JOIN locations l ON l.id = ps.location_id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchone()["c"]
+
+        sql = f"{_BASE_POST_SELECT} WHERE {where_sql} ORDER BY {order_clause} LIMIT ? OFFSET ?"
+        rows = conn.execute(sql, [*params, *order_params, limit + 1, offset]).fetchall()
         has_more = len(rows) > limit
         rows = rows[:limit]
-        return JSONResponse({"posts": enrich_posts(conn, rows, viewer), "has_more": has_more})
+        return JSONResponse({"posts": enrich_posts(conn, rows, viewer), "has_more": has_more, "total": total})
 
 
 async def explore_overview(request: Request):
@@ -440,6 +503,7 @@ async def create_post(request: Request):
     caption = str(form.get("caption", "")).strip()
     description = str(form.get("description", "")).strip()
     category_id = str(form.get("category_id", "")).strip()
+    subcategory = str(form.get("subcategory", "")).strip()[:80]
     location_id = str(form.get("location_id", "")).strip()
     location_label = str(form.get("location_label", "")).strip()[:120]
     is_approx = str(form.get("is_approximate_location", "0")).lower() in {"1", "true", "on"}
@@ -493,13 +557,13 @@ async def create_post(request: Request):
         conn.execute(
             """
             INSERT INTO posts (
-                id, author_id, caption, description, category_id, location_id, location_label,
+                id, author_id, caption, description, category_id, subcategory, location_id, location_label,
                 is_approximate_location, latitude, longitude, visibility, is_anonymous,
                 verification_status, is_sensitive, language, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community_submitted', ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'community_submitted', ?, ?, ?, ?)
             """,
             (
-                post_id, user["id"], caption, description, category_id, location_id, final_label,
+                post_id, user["id"], caption, description, category_id, subcategory, location_id, final_label,
                 int(is_approx), lat, lng, visibility, int(is_anonymous), int(is_sensitive), language, now, now,
             ),
         )
@@ -895,20 +959,35 @@ async def map_posts(request: Request):
     qp = request.query_params
     category_id = qp.get("category_id", "").strip()
     location_id = qp.get("location_id", "").strip()
+    country = qp.get("country", "").strip()
+    state = qp.get("state", "").strip()
+    city = qp.get("city", "").strip()
+    area = qp.get("area", "").strip()
     q = qp.get("q", "").strip()
     hours = qp.get("hours", "").strip()
+    if hours and hours not in {"6", "24", "72", "168"}:
+        raise HTTPException(status_code=400, detail="Invalid hours filter. Use 6, 24, 72, or 168.")
     with db_session() as conn:
         viewer = get_current_user(conn, request)
         where = ["u.is_banned = 0", "u.is_suspended = 0", "ps.visibility = 'public'"]
         params: list[Any] = []
         if category_id:
-            where.append("ps.category_id = ?")
-            params.append(category_id)
-        if location_id:
-            loc_ids = _expand_location_ids(conn, location_id)
-            placeholders = ",".join("?" for _ in loc_ids)
-            where.append(f"ps.location_id IN ({placeholders})")
-            params.extend(loc_ids)
+            cat_ids = expand_category_ids(conn, category_id)
+            where.append(f"ps.category_id IN ({','.join('?' for _ in cat_ids)})")
+            params.extend(cat_ids)
+        apply_location_filters(
+            conn,
+            where,
+            params,
+            loc_col="ps.location_id",
+            label_col="ps.location_label",
+            loc_alias="l",
+            location_id=location_id,
+            country=country,
+            state=state,
+            city=city,
+            area=area,
+        )
         if q:
             like_q = f"%{q}%"
             where.append("(ps.caption LIKE ? OR ps.location_label LIKE ? OR l.name LIKE ? OR l.district LIKE ?)")

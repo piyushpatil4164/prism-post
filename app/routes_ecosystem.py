@@ -15,7 +15,17 @@ from app.services_ai import (
     summarize_live_story,
     translate_content,
 )
-from app.utils import create_notification, enrich_posts, save_uploaded_media
+from app.utils import (
+    VALID_VERIFICATION_STATUSES,
+    apply_location_filters,
+    create_notification,
+    enrich_posts,
+    expand_category_ids,
+    normalize_post_type,
+    parse_int_query,
+    save_uploaded_media,
+    validate_date_range,
+)
 
 
 def _slugify(text: str) -> str:
@@ -1093,57 +1103,28 @@ async def vote_poll(request: Request):
 
 # ---------------- LOCAL EVENTS CALENDAR ---------------- #
 
-async def list_or_create_events(request: Request):
-    if request.method == "GET":
-        qp = request.query_params
-        loc_id = qp.get("location_id", "").strip()
-        cat_id = qp.get("category_id", "").strip()
-        q = qp.get("q", "").strip()
-        with db_session() as conn:
-            viewer = get_current_user(conn, request)
-            viewer_id = viewer["id"] if viewer else ""
-            where = ["e.moderation_status = 'approved'"]
-            params: list[Any] = [viewer_id]
-            if loc_id:
-                where.append("(e.location_id = ? OR l.parent_id = ?)")
-                params.extend([loc_id, loc_id])
-            if cat_id:
-                where.append("e.category_id = ?")
-                params.append(cat_id)
-            if q:
-                like_q = f"%{q}%"
-                where.append("(e.title LIKE ? OR e.description LIKE ? OR e.location_label LIKE ? OR l.name LIKE ?)")
-                params.extend([like_q, like_q, like_q, like_q])
-            rows = conn.execute(
-                f"""
-                SELECT e.*, l.name AS location_name, c.name AS category_name, c.color AS category_color,
-                       u.username AS organizer_username, p.display_name AS organizer_display_name,
-                       EXISTS(SELECT 1 FROM event_participants ep WHERE ep.event_id = e.id AND ep.user_id = ?) AS is_interested
-                FROM events e
-                JOIN locations l ON l.id = e.location_id
-                JOIN categories c ON c.id = e.category_id
-                JOIN users u ON u.id = e.organizer_id
-                JOIN profiles p ON p.user_id = u.id
-                WHERE {' AND '.join(where)}
-                ORDER BY e.starts_at ASC
-                LIMIT 50
-                """,
-                params,
-            ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["is_interested"] = bool(d["is_interested"])
-                out.append(d)
-            return JSONResponse({"events": out})
+_EVENT_SELECT = """
+    SELECT e.*, l.name AS location_name, l.district AS location_district,
+           l.state AS location_state, l.country AS location_country,
+           c.name AS category_name, c.color AS category_color,
+           u.username AS organizer_username, p.display_name AS organizer_display_name,
+           EXISTS(SELECT 1 FROM event_participants ep WHERE ep.event_id = e.id AND ep.user_id = ?) AS is_interested
+    FROM events e
+    JOIN locations l ON l.id = e.location_id
+    JOIN categories c ON c.id = e.category_id
+    JOIN users u ON u.id = e.organizer_id
+    JOIN profiles p ON p.user_id = u.id
+"""
 
+
+async def _parse_event_payload(request: Request) -> dict[str, Any]:
     ct = (request.headers.get("content-type") or "").lower()
     media_url = ""
     if "multipart/form-data" in ct:
         form = await request.form()
         title = str(form.get("title", "")).strip()
         description = str(form.get("description", "")).strip()
-        category_id = str(form.get("category_id", "cat-events")).strip()
+        category_id = str(form.get("category_id", "cat-events")).strip() or "cat-events"
         location_id = str(form.get("location_id", "")).strip()
         location_label = str(form.get("location_label", "")).strip()[:120]
         starts_at = str(form.get("starts_at", "")).strip()
@@ -1155,28 +1136,192 @@ async def list_or_create_events(request: Request):
         body = await request.json()
         title = str(body.get("title", "")).strip()
         description = str(body.get("description", "")).strip()
-        category_id = str(body.get("category_id", "cat-events")).strip()
+        category_id = str(body.get("category_id", "cat-events")).strip() or "cat-events"
         location_id = str(body.get("location_id", "")).strip()
         location_label = str(body.get("location_label", "")).strip()[:120]
         starts_at = str(body.get("starts_at", "")).strip()
 
     if not title or not starts_at:
         raise HTTPException(status_code=400, detail="Event title and start date/time are required.")
+    return {
+        "title": title[:200],
+        "description": description[:2500],
+        "category_id": category_id,
+        "location_id": location_id,
+        "location_label": location_label,
+        "starts_at": starts_at,
+        "media_url": media_url,
+    }
 
+
+def _serialize_event_row(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    d["is_interested"] = bool(d.get("is_interested"))
+    return d
+
+
+async def list_or_create_events(request: Request):
+    if request.method == "GET":
+        qp = request.query_params
+        loc_id = qp.get("location_id", "").strip()
+        country = qp.get("country", "").strip()
+        state = qp.get("state", "").strip()
+        city = qp.get("city", "").strip()
+        area = qp.get("area", "").strip()
+        cat_id = qp.get("category_id", "").strip()
+        q = qp.get("q", "").strip()
+        with db_session() as conn:
+            viewer = get_current_user(conn, request)
+            viewer_id = viewer["id"] if viewer else ""
+            where = ["e.moderation_status = 'approved'"]
+            params: list[Any] = [viewer_id]
+            apply_location_filters(
+                conn,
+                where,
+                params,
+                loc_col="e.location_id",
+                label_col="e.location_label",
+                loc_alias="l",
+                location_id=loc_id,
+                country=country,
+                state=state,
+                city=city,
+                area=area,
+            )
+            if cat_id:
+                cat_ids = expand_category_ids(conn, cat_id)
+                where.append(f"e.category_id IN ({','.join('?' for _ in cat_ids)})")
+                params.extend(cat_ids)
+            if q:
+                like_q = f"%{q}%"
+                where.append("(e.title LIKE ? OR e.description LIKE ? OR e.location_label LIKE ? OR l.name LIKE ?)")
+                params.extend([like_q, like_q, like_q, like_q])
+            rows = conn.execute(
+                f"{_EVENT_SELECT} WHERE {' AND '.join(where)} ORDER BY e.starts_at ASC LIMIT 50",
+                params,
+            ).fetchall()
+            out = [_serialize_event_row(r) for r in rows]
+
+            my_out: list[dict[str, Any]] = []
+            if viewer_id:
+                my_rows = conn.execute(
+                    f"""
+                    {_EVENT_SELECT}
+                    WHERE e.organizer_id = ? AND e.moderation_status <> 'removed'
+                    ORDER BY CASE e.moderation_status
+                        WHEN 'changes_requested' THEN 0
+                        WHEN 'pending' THEN 1
+                        WHEN 'rejected' THEN 2
+                        ELSE 3
+                    END, e.created_at DESC
+                    LIMIT 30
+                    """,
+                    (viewer_id, viewer_id),
+                ).fetchall()
+                my_out = [_serialize_event_row(r) for r in my_rows]
+
+            return JSONResponse({"events": out, "my_events": my_out})
+
+    payload = await _parse_event_payload(request)
     with db_session() as conn:
         user = require_user(conn, request)
-        loc = conn.execute("SELECT name FROM locations WHERE id = ?", (location_id,)).fetchone()
+        loc = conn.execute("SELECT name FROM locations WHERE id = ? AND is_active = 1", (payload["location_id"],)).fetchone()
         if not loc:
             raise HTTPException(status_code=400, detail="Valid location is required.")
+        cat = conn.execute("SELECT id FROM categories WHERE id = ? AND is_active = 1", (payload["category_id"],)).fetchone()
+        if not cat:
+            raise HTTPException(status_code=400, detail="Valid category is required.")
+
+        mod_status = "approved" if user.get("is_trusted_contributor") else "pending"
         eid = new_id()
+        now = utc_now_iso()
         conn.execute(
             """
-            INSERT INTO events (id, organizer_id, title, description, category_id, location_id, location_label, starts_at, media_url, moderation_status)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved')
+            INSERT INTO events (
+                id, organizer_id, title, description, category_id, location_id,
+                location_label, starts_at, media_url, moderation_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (eid, user["id"], title[:200], description[:2500], category_id, location_id, location_label or loc["name"], starts_at, media_url),
+            (
+                eid,
+                user["id"],
+                payload["title"],
+                payload["description"],
+                payload["category_id"],
+                payload["location_id"],
+                payload["location_label"] or loc["name"],
+                payload["starts_at"],
+                payload["media_url"],
+                mod_status,
+                now,
+                now,
+            ),
         )
-        return JSONResponse({"event_id": eid}, status_code=201)
+        return JSONResponse({"event_id": eid, "moderation_status": mod_status}, status_code=201)
+
+
+async def event_detail_or_update(request: Request):
+    eid = request.path_params["event_id"]
+    with db_session() as conn:
+        viewer = get_current_user(conn, request)
+        viewer_id = viewer["id"] if viewer else ""
+        if request.method == "GET":
+            row = conn.execute(f"{_EVENT_SELECT} WHERE e.id = ?", (viewer_id, eid)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Event not found.")
+            is_mod = bool(viewer and viewer.get("role") in {"moderator", "admin"})
+            is_org = bool(viewer and viewer["id"] == row["organizer_id"])
+            if row["moderation_status"] != "approved" and not (is_org or is_mod):
+                raise HTTPException(status_code=404, detail="Event not found.")
+            if row["moderation_status"] == "removed" and not is_mod:
+                raise HTTPException(status_code=404, detail="Event not found.")
+            return JSONResponse({"event": _serialize_event_row(row)})
+
+        user = require_user(conn, request)
+        existing = conn.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Event not found.")
+        is_mod = user.get("role") in {"moderator", "admin"}
+        if existing["organizer_id"] != user["id"] and not is_mod:
+            raise HTTPException(status_code=403, detail="Only the organizer or a moderator can edit this event.")
+        if existing["moderation_status"] in {"rejected", "removed"} and not is_mod:
+            raise HTTPException(status_code=403, detail="Rejected or removed events cannot be resubmitted.")
+
+    payload = await _parse_event_payload(request)
+    with db_session() as conn:
+        user = require_user(conn, request)
+        existing = conn.execute("SELECT * FROM events WHERE id = ?", (eid,)).fetchone()
+        loc = conn.execute("SELECT name FROM locations WHERE id = ? AND is_active = 1", (payload["location_id"],)).fetchone()
+        if not loc:
+            raise HTTPException(status_code=400, detail="Valid location is required.")
+        cat = conn.execute("SELECT id FROM categories WHERE id = ? AND is_active = 1", (payload["category_id"],)).fetchone()
+        if not cat:
+            raise HTTPException(status_code=400, detail="Valid category is required.")
+
+        next_status = "approved" if user.get("is_trusted_contributor") else "pending"
+        media_url = payload["media_url"] or existing["media_url"]
+        now = utc_now_iso()
+        conn.execute(
+            """
+            UPDATE events
+            SET title = ?, description = ?, category_id = ?, location_id = ?, location_label = ?,
+                starts_at = ?, media_url = ?, moderation_status = ?, moderation_notes = '', updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                payload["title"],
+                payload["description"],
+                payload["category_id"],
+                payload["location_id"],
+                payload["location_label"] or loc["name"],
+                payload["starts_at"],
+                media_url,
+                next_status,
+                now,
+                eid,
+            ),
+        )
+        return JSONResponse({"event_id": eid, "moderation_status": next_status})
 
 
 async def toggle_event_interested(request: Request):
@@ -1184,7 +1329,7 @@ async def toggle_event_interested(request: Request):
     with db_session() as conn:
         user = require_user(conn, request)
         if not conn.execute("SELECT 1 FROM events WHERE id = ? AND moderation_status = 'approved'", (eid,)).fetchone():
-            raise HTTPException(status_code=404, detail="Event not found.")
+            raise HTTPException(status_code=404, detail="Event not found or not yet approved.")
         if request.method == "POST":
             conn.execute("INSERT OR IGNORE INTO event_participants (event_id, user_id, status) VALUES (?, ?, 'interested')", (eid, user["id"]))
             interested = True
@@ -1202,59 +1347,214 @@ async def unified_search(request: Request):
     qp = request.query_params
     q = qp.get("q", "").strip()
     loc_id = qp.get("location_id", "").strip()
+    country = qp.get("country", "").strip()
+    state = qp.get("state", "").strip()
+    city = qp.get("city", "").strip()
+    area = qp.get("area", "").strip()
     cat_id = qp.get("category_id", "").strip()
+    subcategory = qp.get("subcategory", "").strip()
+    verification_status = qp.get("verification_status", "").strip()
+    if verification_status and verification_status not in VALID_VERIFICATION_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid verification_status filter.")
+    norm_media_type = normalize_post_type(qp.get("post_type", ""), qp.get("media_type", ""))
+    date_from, date_to = validate_date_range(qp.get("date_from"), qp.get("date_to"))
+    sort = qp.get("sort", "latest").strip().lower()
+    if sort not in {"latest", "popular", "trending"}:
+        raise HTTPException(status_code=400, detail="Invalid sort value.")
+    limit = parse_int_query(qp.get("limit"), "limit", 10, 1, 50)
+    offset = parse_int_query(qp.get("offset"), "offset", 0, 0, 100000)
+
+    df_ts = f"{date_from}T00:00:00Z" if date_from and len(date_from) == 10 else date_from
+    dt_ts = f"{date_to}T23:59:59Z" if date_to and len(date_to) == 10 else date_to
+
     with db_session() as conn:
-        like_q = f"%{q}%" if q else "%"
+        cat_ids = expand_category_ids(conn, cat_id) if cat_id else []
+        like_q = f"%{q}%" if q else ""
+
+        # 1. Live Stories
+        st_where = ["ls.is_removed = 0"]
+        st_params: list[Any] = []
+        if q:
+            st_where.append("(ls.title LIKE ? OR ls.summary LIKE ? OR l.name LIKE ? OR c.name LIKE ?)")
+            st_params.extend([like_q, like_q, like_q, like_q])
+        apply_location_filters(
+            conn, st_where, st_params,
+            loc_col="ls.location_id", loc_alias="l",
+            location_id=loc_id, country=country, state=state, city=city, area=area,
+        )
+        if cat_ids:
+            st_where.append(f"ls.category_id IN ({','.join('?' for _ in cat_ids)})")
+            st_params.extend(cat_ids)
+        if subcategory:
+            st_where.append(
+                "(LOWER(c.id) = LOWER(?) OR LOWER(c.slug) = LOWER(?) OR LOWER(c.name) = LOWER(?) "
+                "OR EXISTS(SELECT 1 FROM posts p2 WHERE p2.story_id = ls.id AND LOWER(p2.subcategory) = LOWER(?)))"
+            )
+            st_params.extend([subcategory, subcategory, subcategory, subcategory])
+        if verification_status:
+            st_where.append(
+                "EXISTS(SELECT 1 FROM story_updates su WHERE su.story_id = ls.id AND su.is_removed = 0 AND su.verification_status = ?)"
+            )
+            st_params.append(verification_status)
+        if norm_media_type == "text":
+            st_where.append(
+                "NOT EXISTS(SELECT 1 FROM story_updates su WHERE su.story_id = ls.id AND su.is_removed = 0 AND su.media_type <> '')"
+            )
+        elif norm_media_type in {"image", "video"}:
+            st_where.append(
+                "EXISTS(SELECT 1 FROM story_updates su WHERE su.story_id = ls.id AND su.is_removed = 0 AND su.media_type = ?)"
+            )
+            st_params.append(norm_media_type)
+        if df_ts:
+            st_where.append("ls.updated_at >= ?")
+            st_params.append(df_ts)
+        if dt_ts:
+            st_where.append("ls.updated_at <= ?")
+            st_params.append(dt_ts)
+        st_order = "ls.updates_count DESC, ls.followers_count DESC, ls.updated_at DESC" if sort in {"popular", "trending"} else "ls.updated_at DESC"
         stories = rows_to_dicts(
             conn.execute(
-                """
+                f"""
                 SELECT ls.*, l.name AS location_name, c.name AS category_name
                 FROM live_stories ls
                 JOIN locations l ON l.id = ls.location_id
                 JOIN categories c ON c.id = ls.category_id
-                WHERE ls.is_removed = 0 AND (ls.title LIKE ? OR ls.summary LIKE ? OR l.name LIKE ?)
-                ORDER BY ls.updated_at DESC LIMIT 10
+                WHERE {' AND '.join(st_where)}
+                ORDER BY {st_order} LIMIT ? OFFSET ?
                 """,
-                (like_q, like_q, like_q),
+                [*st_params, limit, offset],
             ).fetchall()
         )
+
+        # 2. Civic Watch Issues
+        ci_where = ["ci.is_removed = 0"]
+        ci_params: list[Any] = []
+        if q:
+            ci_where.append("(ci.title LIKE ? OR ci.description LIKE ? OR ci.location_label LIKE ? OR l.name LIKE ?)")
+            ci_params.extend([like_q, like_q, like_q, like_q])
+        apply_location_filters(
+            conn, ci_where, ci_params,
+            loc_col="ci.location_id", label_col="ci.location_label", loc_alias="l",
+            location_id=loc_id, country=country, state=state, city=city, area=area,
+        )
+        if cat_ids and "cat-issues" not in cat_ids:
+            ci_where.append("1=0")
+        if subcategory:
+            ci_where.append("LOWER(ci.issue_type) = LOWER(?)")
+            ci_params.append(subcategory)
+        if verification_status:
+            ci_where.append("1=0")
+        if norm_media_type == "text":
+            ci_where.append("ci.media_type = ''")
+        elif norm_media_type in {"image", "video"}:
+            ci_where.append("ci.media_type = ?")
+            ci_params.append(norm_media_type)
+        if df_ts:
+            ci_where.append("ci.created_at >= ?")
+            ci_params.append(df_ts)
+        if dt_ts:
+            ci_where.append("ci.created_at <= ?")
+            ci_params.append(dt_ts)
+        ci_order = "ci.support_count DESC, ci.created_at DESC" if sort in {"popular", "trending"} else "ci.created_at DESC"
         civic = rows_to_dicts(
             conn.execute(
-                """
+                f"""
                 SELECT ci.*, l.name AS location_name
                 FROM civic_issues ci
                 JOIN locations l ON l.id = ci.location_id
-                WHERE ci.is_removed = 0 AND (ci.title LIKE ? OR ci.description LIKE ? OR l.name LIKE ?)
-                ORDER BY ci.support_count DESC LIMIT 10
+                WHERE {' AND '.join(ci_where)}
+                ORDER BY {ci_order} LIMIT ? OFFSET ?
                 """,
-                (like_q, like_q, like_q),
+                [*ci_params, limit, offset],
             ).fetchall()
         )
+
+        # 3. Community Groups
+        gr_where = ["g.is_removed = 0"]
+        gr_params: list[Any] = []
+        if q:
+            gr_where.append("(g.name LIKE ? OR g.description LIKE ? OR COALESCE(l.name, '') LIKE ?)")
+            gr_params.extend([like_q, like_q, like_q])
+        apply_location_filters(
+            conn, gr_where, gr_params,
+            loc_col="g.location_id", loc_alias="l",
+            location_id=loc_id, country=country, state=state, city=city, area=area,
+        )
+        if cat_ids:
+            gr_where.append(f"g.category_id IN ({','.join('?' for _ in cat_ids)})")
+            gr_params.extend(cat_ids)
+        if subcategory:
+            gr_where.append("(LOWER(COALESCE(c.id, '')) = LOWER(?) OR LOWER(COALESCE(c.slug, '')) = LOWER(?) OR LOWER(COALESCE(c.name, '')) = LOWER(?))")
+            gr_params.extend([subcategory, subcategory, subcategory])
+        if verification_status or norm_media_type in {"image", "video"}:
+            gr_where.append("1=0")
+        if df_ts:
+            gr_where.append("g.created_at >= ?")
+            gr_params.append(df_ts)
+        if dt_ts:
+            gr_where.append("g.created_at <= ?")
+            gr_params.append(dt_ts)
+        gr_order = "g.members_count DESC, g.created_at DESC" if sort in {"popular", "trending"} else "g.created_at DESC"
         groups = rows_to_dicts(
             conn.execute(
-                """
+                f"""
                 SELECT g.*, l.name AS location_name
                 FROM community_groups g
                 LEFT JOIN locations l ON l.id = g.location_id
-                WHERE g.is_removed = 0 AND (g.name LIKE ? OR g.description LIKE ?)
-                ORDER BY g.members_count DESC LIMIT 10
+                LEFT JOIN categories c ON c.id = g.category_id
+                WHERE {' AND '.join(gr_where)}
+                ORDER BY {gr_order} LIMIT ? OFFSET ?
                 """,
-                (like_q, like_q),
+                [*gr_params, limit, offset],
             ).fetchall()
         )
+
+        # 4. Approved Public Events ONLY
+        ev_where = ["e.moderation_status = 'approved'"]
+        ev_params: list[Any] = []
+        if q:
+            ev_where.append("(e.title LIKE ? OR e.description LIKE ? OR e.location_label LIKE ? OR l.name LIKE ?)")
+            ev_params.extend([like_q, like_q, like_q, like_q])
+        apply_location_filters(
+            conn, ev_where, ev_params,
+            loc_col="e.location_id", label_col="e.location_label", loc_alias="l",
+            location_id=loc_id, country=country, state=state, city=city, area=area,
+        )
+        if cat_ids:
+            ev_where.append(f"e.category_id IN ({','.join('?' for _ in cat_ids)})")
+            ev_params.extend(cat_ids)
+        if subcategory:
+            ev_where.append("(LOWER(c.id) = LOWER(?) OR LOWER(c.slug) = LOWER(?) OR LOWER(c.name) = LOWER(?))")
+            ev_params.extend([subcategory, subcategory, subcategory])
+        if verification_status:
+            ev_where.append("1=0")
+        if norm_media_type == "text":
+            ev_where.append("e.media_url = ''")
+        elif norm_media_type == "image":
+            ev_where.append("e.media_url <> ''")
+        elif norm_media_type == "video":
+            ev_where.append("1=0")
+        if df_ts:
+            ev_where.append("e.starts_at >= ?")
+            ev_params.append(df_ts)
+        if dt_ts:
+            ev_where.append("e.starts_at <= ?")
+            ev_params.append(dt_ts)
+        ev_order = "e.interested_count DESC, e.starts_at ASC" if sort in {"popular", "trending"} else "e.starts_at ASC"
         events = rows_to_dicts(
             conn.execute(
-                """
+                f"""
                 SELECT e.*, l.name AS location_name, c.name AS category_name
                 FROM events e
                 JOIN locations l ON l.id = e.location_id
                 JOIN categories c ON c.id = e.category_id
-                WHERE e.moderation_status = 'approved' AND (e.title LIKE ? OR e.description LIKE ? OR l.name LIKE ?)
-                ORDER BY e.starts_at ASC LIMIT 10
+                WHERE {' AND '.join(ev_where)}
+                ORDER BY {ev_order} LIMIT ? OFFSET ?
                 """,
-                (like_q, like_q, like_q),
+                [*ev_params, limit, offset],
             ).fetchall()
         )
+
         return JSONResponse({"stories": stories, "civic_issues": civic, "groups": groups, "events": events})
 
 
@@ -1350,6 +1650,7 @@ ecosystem_routes = [
     Route("/api/polls", list_or_create_polls, methods=["GET", "POST"]),
     Route("/api/polls/{poll_id}/vote", vote_poll, methods=["POST"]),
     Route("/api/events", list_or_create_events, methods=["GET", "POST"]),
+    Route("/api/events/{event_id}", event_detail_or_update, methods=["GET", "PUT"]),
     Route("/api/events/{event_id}/interested", toggle_event_interested, methods=["POST", "DELETE"]),
     Route("/api/search/all", unified_search, methods=["GET"]),
     Route("/api/ai/suggest-category", ai_suggest_category_route, methods=["POST"]),

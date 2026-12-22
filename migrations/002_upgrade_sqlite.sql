@@ -201,12 +201,17 @@ CREATE TABLE IF NOT EXISTS events (
     starts_at TEXT NOT NULL,
     ends_at TEXT,
     media_url TEXT NOT NULL DEFAULT '',
-    moderation_status TEXT NOT NULL DEFAULT 'approved' CHECK (moderation_status IN ('pending', 'approved', 'removed')),
+    moderation_status TEXT NOT NULL DEFAULT 'pending' CHECK (moderation_status IN ('pending', 'approved', 'changes_requested', 'rejected', 'removed')),
+    moderation_notes TEXT NOT NULL DEFAULT '',
+    reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    reviewed_at TEXT,
     interested_count INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_starts ON events(starts_at ASC);
+CREATE INDEX IF NOT EXISTS idx_events_mod_status ON events(moderation_status, starts_at ASC);
 
 CREATE TABLE IF NOT EXISTS event_participants (
     event_id TEXT NOT NULL REFERENCES events(id) ON DELETE CASCADE,

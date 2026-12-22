@@ -217,6 +217,59 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('002_upgrade')")
 
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version = '003_stage0_search_events'").fetchone():
+        cat_cols = _table_columns(conn, "categories")
+        if "parent_id" not in cat_cols:
+            conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL")
+
+        post_cols = _table_columns(conn, "posts")
+        if "subcategory" not in post_cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN subcategory TEXT NOT NULL DEFAULT ''")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_posts_subcategory ON posts(subcategory)")
+
+        ev_cols = _table_columns(conn, "events")
+        if "moderation_notes" not in ev_cols:
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            conn.executescript(
+                """
+                CREATE TABLE events_v3 (
+                    id TEXT PRIMARY KEY,
+                    organizer_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    category_id TEXT NOT NULL REFERENCES categories(id),
+                    location_id TEXT NOT NULL REFERENCES locations(id),
+                    location_label TEXT NOT NULL DEFAULT '',
+                    starts_at TEXT NOT NULL,
+                    ends_at TEXT,
+                    media_url TEXT NOT NULL DEFAULT '',
+                    moderation_status TEXT NOT NULL DEFAULT 'pending' CHECK (moderation_status IN ('pending', 'approved', 'changes_requested', 'rejected', 'removed')),
+                    moderation_notes TEXT NOT NULL DEFAULT '',
+                    reviewed_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+                    reviewed_at TEXT,
+                    interested_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                );
+                INSERT INTO events_v3 (
+                    id, organizer_id, title, description, category_id, location_id,
+                    location_label, starts_at, ends_at, media_url, moderation_status,
+                    moderation_notes, reviewed_by, reviewed_at, interested_count, created_at, updated_at
+                )
+                SELECT id, organizer_id, title, description, category_id, location_id,
+                       location_label, starts_at, ends_at, media_url, moderation_status,
+                       '', NULL, NULL, interested_count, created_at, created_at
+                FROM events;
+                DROP TABLE events;
+                ALTER TABLE events_v3 RENAME TO events;
+                CREATE INDEX IF NOT EXISTS idx_events_starts ON events(starts_at ASC);
+                CREATE INDEX IF NOT EXISTS idx_events_mod_status ON events(moderation_status, starts_at ASC);
+                """
+            )
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+        conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('003_stage0_search_events')")
+
     # Default platform configuration
     defaults = [
         ("ai_enabled", "1"),

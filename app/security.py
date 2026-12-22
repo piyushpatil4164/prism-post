@@ -210,7 +210,24 @@ def get_current_user(conn: Any, request: Request) -> dict[str, Any] | None:
     u_dict = dict(user)
     if u_dict["is_banned"] or u_dict["is_suspended"]:
         return None
+    u_dict["is_trusted_contributor"] = is_trusted_for_direct_publishing(conn, u_dict)
     return u_dict
+
+
+def is_trusted_for_direct_publishing(conn: Any, user: dict[str, Any]) -> bool:
+    """Reuse user_roles and user_badges to determine direct publishing privileges."""
+    if user.get("role") in {"moderator", "admin"}:
+        return True
+    row = conn.execute(
+        """
+        SELECT 1 FROM user_badges
+        WHERE user_id = ? AND is_active = 1
+          AND badge_code IN ('trusted_contributor', 'verified_journalist')
+        LIMIT 1
+        """,
+        (user["id"],),
+    ).fetchone()
+    return bool(row)
 
 
 def require_user(conn: Any, request: Request) -> dict[str, Any]:

@@ -3,6 +3,7 @@ import math
 import os
 import re
 import smtplib
+from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,155 @@ from app.config import settings
 from app.database import new_id
 
 HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]{2,40})")
+_ISO_DATE_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$"
+)
+VALID_VERIFICATION_STATUSES = {"community_submitted", "under_review", "verified", "disputed", "corrected"}
+VALID_POST_TYPES = {"text", "image", "photo", "video"}
+
+
+def parse_int_query(raw: str | None, name: str, default: int, minimum: int, maximum: int) -> int:
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid integer value for '{name}'.")
+    if val < minimum:
+        raise HTTPException(status_code=400, detail=f"Parameter '{name}' must be >= {minimum}.")
+    return min(val, maximum)
+
+
+def validate_date_param(raw: str | None, name: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if not _ISO_DATE_RE.match(val):
+        raise HTTPException(status_code=400, detail=f"Invalid date format for '{name}'. Use YYYY-MM-DD.")
+    try:
+        datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Invalid calendar date for '{name}'.")
+    return val
+
+
+def validate_date_range(date_from: str | None, date_to: str | None) -> tuple[str, str]:
+    df = validate_date_param(date_from, "date_from")
+    dt = validate_date_param(date_to, "date_to")
+    if df and dt:
+        df_cmp = f"{df}T00:00:00Z" if len(df) == 10 else df
+        dt_cmp = f"{dt}T23:59:59Z" if len(dt) == 10 else dt
+        if df_cmp > dt_cmp:
+            raise HTTPException(status_code=400, detail="'date_from' cannot be later than 'date_to'.")
+    return df, dt
+
+
+def expand_location_ids(conn: Any, location_id: str) -> list[str]:
+    """Return location_id plus all active descendant areas/towns/talukas."""
+    seen: list[str] = [location_id]
+    queue: list[str] = [location_id]
+    while queue:
+        curr = queue.pop(0)
+        children = conn.execute(
+            "SELECT id FROM locations WHERE parent_id = ? AND is_active = 1",
+            (curr,),
+        ).fetchall()
+        for c in children:
+            cid = c["id"]
+            if cid not in seen:
+                seen.append(cid)
+                queue.append(cid)
+    return seen
+
+
+def expand_category_ids(conn: Any, category_id: str) -> list[str]:
+    """Resolve a category id/slug and include active child categories."""
+    root = conn.execute(
+        "SELECT id FROM categories WHERE (id = ? OR LOWER(slug) = LOWER(?)) AND is_active = 1",
+        (category_id, category_id),
+    ).fetchone()
+    root_id = root["id"] if root else category_id
+    seen: list[str] = [root_id]
+    queue: list[str] = [root_id]
+    while queue:
+        curr = queue.pop(0)
+        children = conn.execute(
+            "SELECT id FROM categories WHERE parent_id = ? AND is_active = 1",
+            (curr,),
+        ).fetchall()
+        for c in children:
+            cid = c["id"]
+            if cid not in seen:
+                seen.append(cid)
+                queue.append(cid)
+    return seen
+
+
+def apply_location_filters(
+    conn: Any,
+    where: list[str],
+    params: list[Any],
+    *,
+    loc_col: str,
+    label_col: str | None = None,
+    loc_alias: str = "l",
+    location_id: str = "",
+    country: str = "",
+    state: str = "",
+    city: str = "",
+    area: str = "",
+) -> None:
+    """Apply hierarchical location_id, country, state, city, and area filters consistently."""
+    if location_id:
+        loc_ids = expand_location_ids(conn, location_id)
+        ph = ",".join("?" for _ in loc_ids)
+        where.append(f"{loc_col} IN ({ph})")
+        params.extend(loc_ids)
+    if country:
+        where.append(f"LOWER({loc_alias}.country) = LOWER(?)")
+        params.append(country)
+    if state:
+        where.append(f"LOWER({loc_alias}.state) = LOWER(?)")
+        params.append(state)
+    if city:
+        where.append(
+            f"(LOWER({loc_alias}.district) = LOWER(?) "
+            f"OR ({loc_alias}.area_type IN ('city', 'district', 'taluka', 'town') AND LOWER({loc_alias}.name) = LOWER(?)) "
+            f"OR EXISTS (SELECT 1 FROM locations lp WHERE lp.id = {loc_alias}.parent_id AND LOWER(lp.name) = LOWER(?)))"
+        )
+        params.extend([city, city, city])
+    if area:
+        matched = conn.execute(
+            "SELECT id FROM locations WHERE (id = ? OR LOWER(slug) = LOWER(?) OR LOWER(name) = LOWER(?)) AND is_active = 1 LIMIT 1",
+            (area, area, area),
+        ).fetchone()
+        if matched:
+            area_ids = expand_location_ids(conn, matched["id"])
+            ph = ",".join("?" for _ in area_ids)
+            where.append(f"{loc_col} IN ({ph})")
+            params.extend(area_ids)
+        elif label_col:
+            like_a = f"%{area}%"
+            where.append(f"(LOWER({loc_alias}.name) LIKE LOWER(?) OR LOWER(COALESCE({label_col}, '')) LIKE LOWER(?))")
+            params.extend([like_a, like_a])
+        else:
+            where.append(f"LOWER({loc_alias}.name) LIKE LOWER(?)")
+            params.append(f"%{area}%")
+
+
+def normalize_post_type(post_type: str, media_type: str) -> str:
+    """Validate and normalize post_type / media_type filter values."""
+    pt = post_type.strip().lower()
+    mt = media_type.strip().lower()
+    if pt and pt not in VALID_POST_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid post_type filter. Use text, photo, image, or video.")
+    if mt and mt not in VALID_POST_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid media_type filter. Use text, photo, image, or video.")
+    norm_pt = "image" if pt == "photo" else pt
+    norm_mt = "image" if mt == "photo" else mt
+    if norm_pt and norm_mt and norm_pt != norm_mt:
+        raise HTTPException(status_code=400, detail="Conflicting post_type and media_type filters.")
+    return norm_pt or norm_mt
 
 
 def extract_hashtags(text: str) -> list[str]:
@@ -308,7 +458,9 @@ def enrich_posts(
                     "name": d.get("category_name"),
                     "slug": d.get("category_slug"),
                     "color": d.get("category_color"),
+                    "subcategory": d.get("subcategory") or "",
                 },
+                "subcategory": d.get("subcategory") or "",
                 "location": {
                     "id": d["location_id"],
                     "name": d.get("location_name"),

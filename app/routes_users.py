@@ -5,57 +5,97 @@ from starlette.routing import Route
 
 from app.database import db_session, rows_to_dicts
 from app.security import get_current_user, require_user, utc_now_iso
-from app.utils import create_notification, enrich_posts, recompute_reputation, save_avatar_image
+from app.utils import (
+    apply_location_filters,
+    create_notification,
+    enrich_posts,
+    parse_int_query,
+    recompute_reputation,
+    save_avatar_image,
+)
 
 
 async def search_users(request: Request):
-    q = request.query_params.get("q", "").strip()
-    limit = min(int(request.query_params.get("limit", "20")), 50)
+    qp = request.query_params
+    q = qp.get("q", "").strip()
+    location_id = qp.get("location_id", "").strip()
+    country = qp.get("country", "").strip()
+    state = qp.get("state", "").strip()
+    city = qp.get("city", "").strip()
+    area = qp.get("area", "").strip()
+    limit = parse_int_query(qp.get("limit"), "limit", 20, 1, 50)
+    offset = parse_int_query(qp.get("offset"), "offset", 0, 0, 100000)
+
     with db_session() as conn:
         viewer = get_current_user(conn, request)
         viewer_id = viewer["id"] if viewer else ""
+        where = ["u.is_banned = 0", "u.is_suspended = 0"]
+        params: list[Any] = [viewer_id]
+
+        if viewer_id:
+            where.append(
+                """NOT EXISTS(SELECT 1 FROM user_blocks ub
+                    WHERE (ub.blocker_id = ? AND ub.blocked_id = u.id)
+                       OR (ub.blocker_id = u.id AND ub.blocked_id = ?))"""
+            )
+            params.extend([viewer_id, viewer_id])
+
         if q:
+            q_handle = q.lstrip("@")
             like_q = f"%{q}%"
-            rows = conn.execute(
-                """
-                SELECT u.id, u.username, p.display_name, p.bio, p.avatar_url, p.location_label, p.show_location, p.is_verified_badge,
-                       (SELECT COUNT(*) FROM followers f WHERE f.following_id = u.id) AS followers_count,
-                       (SELECT COUNT(*) FROM posts ps WHERE ps.author_id = u.id AND ps.visibility = 'public' AND ps.is_anonymous = 0) AS posts_count,
-                       EXISTS(SELECT 1 FROM followers f2 WHERE f2.follower_id = ? AND f2.following_id = u.id) AS is_following
-                FROM users u
-                JOIN profiles p ON p.user_id = u.id
-                WHERE u.is_banned = 0 AND u.is_suspended = 0
-                  AND (u.username LIKE ? OR p.display_name LIKE ? OR p.bio LIKE ?)
-                ORDER BY p.is_verified_badge DESC, followers_count DESC
-                LIMIT ?
-                """,
-                (viewer_id, like_q, like_q, like_q, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT u.id, u.username, p.display_name, p.bio, p.avatar_url, p.location_label, p.show_location, p.is_verified_badge,
-                       (SELECT COUNT(*) FROM followers f WHERE f.following_id = u.id) AS followers_count,
-                       (SELECT COUNT(*) FROM posts ps WHERE ps.author_id = u.id AND ps.visibility = 'public' AND ps.is_anonymous = 0) AS posts_count,
-                       EXISTS(SELECT 1 FROM followers f2 WHERE f2.follower_id = ? AND f2.following_id = u.id) AS is_following
-                FROM users u
-                JOIN profiles p ON p.user_id = u.id
-                WHERE u.is_banned = 0 AND u.is_suspended = 0
-                ORDER BY p.is_verified_badge DESC, followers_count DESC
-                LIMIT ?
-                """,
-                (viewer_id, limit),
-            ).fetchall()
+            like_handle = f"%{q_handle}%" if q_handle else like_q
+            where.append("(u.username LIKE ? OR p.display_name LIKE ? OR p.bio LIKE ?)")
+            params.extend([like_handle, like_q, like_q])
+
+        has_loc_filter = any([location_id, country, state, city, area])
+        if has_loc_filter:
+            where.append("p.show_location = 1")
+            apply_location_filters(
+                conn,
+                where,
+                params,
+                loc_col="p.location_id",
+                label_col="p.location_label",
+                loc_alias="l",
+                location_id=location_id,
+                country=country,
+                state=state,
+                city=city,
+                area=area,
+            )
+
+        sql = f"""
+            SELECT u.id, u.username, p.display_name, p.bio, p.avatar_url, p.location_id, p.location_label,
+                   p.show_location, p.is_verified_badge,
+                   l.country AS location_country, l.state AS location_state, l.district AS location_district,
+                   (SELECT COUNT(*) FROM followers f WHERE f.following_id = u.id) AS followers_count,
+                   (SELECT COUNT(*) FROM posts ps WHERE ps.author_id = u.id AND ps.visibility = 'public' AND ps.is_anonymous = 0) AS posts_count,
+                   EXISTS(SELECT 1 FROM followers f2 WHERE f2.follower_id = ? AND f2.following_id = u.id) AS is_following
+            FROM users u
+            JOIN profiles p ON p.user_id = u.id
+            LEFT JOIN locations l ON l.id = p.location_id
+            WHERE {' AND '.join(where)}
+            ORDER BY p.is_verified_badge DESC, followers_count DESC, u.username ASC
+            LIMIT ? OFFSET ?
+        """
+        params.extend([limit + 1, offset])
+        rows = conn.execute(sql, params).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
 
         users = []
         for r in rows:
             d = dict(r)
             if not d["show_location"]:
+                d["location_id"] = None
                 d["location_label"] = ""
+                d["location_country"] = ""
+                d["location_state"] = ""
+                d["location_district"] = ""
             d["is_following"] = bool(d["is_following"])
             d["is_verified_badge"] = bool(d["is_verified_badge"])
             users.append(d)
-        return JSONResponse({"users": users})
+        return JSONResponse({"users": users, "has_more": has_more})
 
 
 async def get_user_profile(request: Request):
