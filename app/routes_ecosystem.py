@@ -7,13 +7,13 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.database import db_session, new_id, rows_to_dicts, run_db_async
-from app.security import get_current_user, require_role, require_user, utc_now_iso
+from app.security import get_client_ip, get_current_user, is_rate_limit_enabled, rate_limiter, require_role, require_user, utc_now_iso
 from app.services_ai import (
     answer_story_context,
     detect_duplicate_reports,
+    generate_translation,
     suggest_category,
     summarize_live_story,
-    translate_content,
 )
 from app.utils import (
     VALID_VERIFICATION_STATUSES,
@@ -1611,43 +1611,146 @@ async def unified_search(request: Request):
 # ---------------- AI & TRANSLATION ---------------- #
 
 async def ai_suggest_category_route(request: Request):
+    await run_db_async(lambda conn: require_user(conn, request))
     body = await request.json()
-    caption = str(body.get("caption", ""))
-    description = str(body.get("description", ""))
+    caption = str(body.get("caption", "")).strip()[:500]
+    description = str(body.get("description", "")).strip()[:4000]
     cats = await run_db_async(lambda conn: rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall()))
     return JSONResponse(suggest_category(caption, description, cats))
 
 
 async def ai_check_duplicate_route(request: Request):
+    await run_db_async(lambda conn: require_user(conn, request))
     body = await request.json()
-    caption = str(body.get("caption", ""))
-    description = str(body.get("description", ""))
-    location_id = str(body.get("location_id", ""))
-    category_id = str(body.get("category_id", ""))
+    caption = str(body.get("caption", "")).strip()[:500]
+    description = str(body.get("description", "")).strip()[:4000]
+    location_id = str(body.get("location_id", "")).strip()[:80]
+    category_id = str(body.get("category_id", "")).strip()[:80]
     res = await run_db_async(lambda conn: detect_duplicate_reports(conn, caption, description, location_id, category_id))
     return JSONResponse(res)
 
 
+def _fetch_translatable_source(conn: Any, source_type: str, source_id: str, viewer: dict[str, Any] | None) -> Any:
+    if source_type == "post":
+        row = conn.execute(
+            """
+            SELECT p.caption AS title, p.description AS body, p.visibility, p.author_id,
+                   u.is_banned, u.is_suspended
+            FROM posts p
+            JOIN users u ON u.id = p.author_id
+            WHERE p.id = ? AND p.visibility <> 'removed'
+            """,
+            (source_id,),
+        ).fetchone()
+        if not row or row["is_banned"] or row["is_suspended"]:
+            return None
+        if row["visibility"] != "public":
+            if not viewer:
+                raise HTTPException(status_code=403, detail="Sign in to view or translate follower-only updates.")
+            if viewer["id"] != row["author_id"]:
+                is_fol = conn.execute(
+                    "SELECT 1 FROM followers WHERE follower_id = ? AND following_id = ?",
+                    (viewer["id"], row["author_id"]),
+                ).fetchone()
+                if not is_fol:
+                    raise HTTPException(status_code=403, detail="This post is visible only to followers.")
+        return row
+    if source_type == "story":
+        return conn.execute(
+            "SELECT title, summary AS body FROM live_stories WHERE id = ? AND is_removed = 0",
+            (source_id,),
+        ).fetchone()
+    if source_type == "civic_issue":
+        return conn.execute(
+            "SELECT title, description AS body FROM civic_issues WHERE id = ? AND is_removed = 0",
+            (source_id,),
+        ).fetchone()
+    row = conn.execute(
+        "SELECT title, description AS body, moderation_status, organizer_id FROM events WHERE id = ? AND moderation_status <> 'removed'",
+        (source_id,),
+    ).fetchone()
+    if not row:
+        return None
+    if row["moderation_status"] != "approved":
+        is_allowed = bool(viewer and (viewer["id"] == row["organizer_id"] or viewer.get("role") in {"moderator", "admin"}))
+        if not is_allowed:
+            return None
+    return row
+
+
 async def translate_route(request: Request):
     body = await request.json()
-    source_type = str(body.get("source_type", "post"))
+    source_type = str(body.get("source_type", "post")).strip()
     source_id = str(body.get("source_id", "")).strip()
     target_lang = str(body.get("target_language", "en")).strip().lower()
     if source_type not in {"post", "story", "civic_issue", "event"} or not source_id:
         raise HTTPException(status_code=400, detail="Valid source_type and source_id required.")
-    with db_session() as conn:
-        if source_type == "post":
-            row = conn.execute("SELECT caption AS title, description AS body FROM posts WHERE id = ?", (source_id,)).fetchone()
-        elif source_type == "story":
-            row = conn.execute("SELECT title, summary AS body FROM live_stories WHERE id = ?", (source_id,)).fetchone()
-        elif source_type == "civic_issue":
-            row = conn.execute("SELECT title, description AS body FROM civic_issues WHERE id = ?", (source_id,)).fetchone()
-        else:
-            row = conn.execute("SELECT title, description AS body FROM events WHERE id = ?", (source_id,)).fetchone()
+    if target_lang not in {"en", "hi", "mr"}:
+        raise HTTPException(status_code=400, detail="Unsupported target language. Supported: en, hi, mr.")
+
+    def _lookup(conn):
+        viewer = get_current_user(conn, request)
+        row = _fetch_translatable_source(conn, source_type, source_id, viewer)
         if not row:
             raise HTTPException(status_code=404, detail="Source item not found.")
-        res = await translate_content(conn, source_type, source_id, row["title"], row["body"], target_lang)
-        return JSONResponse(res)
+        cached = conn.execute(
+            "SELECT * FROM translations WHERE source_type = ? AND source_id = ? AND target_language = ?",
+            (source_type, source_id, target_lang),
+        ).fetchone()
+        return {
+            "viewer_id": viewer["id"] if viewer else None,
+            "title": row["title"],
+            "body": row["body"] or "",
+            "cached": dict(cached) if cached else None,
+        }
+
+    lookup = await run_db_async(_lookup)
+    if lookup["cached"]:
+        return JSONResponse(lookup["cached"])
+
+    # Enforce tighter cache-miss rate limits to prevent unauthenticated external API abuse
+    if is_rate_limit_enabled():
+        client_ip = get_client_ip(request)
+        if lookup["viewer_id"]:
+            allowed, retry_after = rate_limiter.check(
+                f"translate_miss_user:{lookup['viewer_id']}", limit=20, window_seconds=60
+            )
+        else:
+            allowed, retry_after = rate_limiter.check(
+                f"translate_miss_anon:{client_ip}", limit=8, window_seconds=60
+            )
+        if not allowed:
+            return JSONResponse(
+                {"detail": "Translation rate limit exceeded. Please wait before translating more items."},
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    t_title, t_body, provider = await generate_translation(lookup["title"], lookup["body"], target_lang)
+
+    def _store(conn):
+        tid = new_id()
+        conn.execute(
+            """
+            INSERT INTO translations (id, source_type, source_id, target_language, translated_title, translated_body, provider)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_type, source_id, target_language) DO UPDATE SET
+                translated_title = excluded.translated_title,
+                translated_body = excluded.translated_body,
+                provider = excluded.provider
+            """,
+            (tid, source_type, source_id, target_lang, t_title, t_body, provider),
+        )
+        return {
+            "source_type": source_type,
+            "source_id": source_id,
+            "target_language": target_lang,
+            "translated_title": t_title,
+            "translated_body": t_body,
+            "provider": provider,
+        }
+
+    return JSONResponse(await run_db_async(_store))
 
 
 # ---------------- MODERATION APPEALS ---------------- #

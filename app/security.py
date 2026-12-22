@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import os
 import re
 import secrets
@@ -108,6 +109,47 @@ rate_limiter = SlidingWindowRateLimiter()
 
 def is_rate_limit_enabled() -> bool:
     return os.getenv("PRISM_RATE_LIMIT_ENABLED", "1").strip().lower() not in {"0", "false", "no"}
+
+
+_MAX_IP_HEADER_LEN = 64
+_MAX_XFF_HEADER_LEN = 512
+
+
+def _parse_valid_ip(raw: str | None) -> str | None:
+    """Validate an IPv4/IPv6 literal, rejecting malformed, zoned, or oversized values."""
+    if not raw or len(raw) > _MAX_IP_HEADER_LEN:
+        return None
+    candidate = raw.strip()
+    if not candidate or "%" in candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
+def get_client_ip(request: Request) -> str:
+    """Resolve client IP safely: trust X-Real-IP only in production; ignore client X-Forwarded-For in production."""
+    is_prod = settings.is_production_runtime()
+
+    real_ip = _parse_valid_ip(request.headers.get("x-real-ip"))
+    if real_ip:
+        return real_ip
+
+    if not is_prod:
+        xff_raw = request.headers.get("x-forwarded-for")
+        if xff_raw and len(xff_raw) <= _MAX_XFF_HEADER_LEN:
+            xff_ip = _parse_valid_ip(xff_raw.split(",", 1)[0])
+            if xff_ip:
+                return xff_ip
+
+    peer_raw = request.client.host if request.client else None
+    peer_ip = _parse_valid_ip(peer_raw)
+    if peer_ip:
+        return peer_ip
+    if not is_prod and peer_raw == "testclient":
+        return "testclient"
+    return "unknown"
 
 
 def attach_session_cookie(response: Response, signed_cookie: str) -> None:

@@ -515,6 +515,7 @@ async def explore_overview(request: Request):
 
 
 async def create_post(request: Request):
+    user = await run_db_async(lambda conn: require_user(conn, request))
     form = await request.form()
     caption = str(form.get("caption", "")).strip()
     description = str(form.get("description", "")).strip()
@@ -550,7 +551,6 @@ async def create_post(request: Request):
         raise HTTPException(status_code=400, detail=f"Maximum {settings.MAX_MEDIA_PER_POST} media files per post.")
 
     def _validate(conn):
-        user = require_user(conn, request)
         cat = conn.execute("SELECT * FROM categories WHERE id = ? AND is_active = 1", (category_id,)).fetchone()
         if not cat:
             raise HTTPException(status_code=400, detail="Please select a valid category.")
@@ -562,9 +562,9 @@ async def create_post(request: Request):
         loc = conn.execute("SELECT * FROM locations WHERE id = ? AND is_active = 1", (location_id,)).fetchone()
         if not loc:
             raise HTTPException(status_code=400, detail="Please select a valid event location.")
-        return user, dict(cat), dict(loc)
+        return dict(cat), dict(loc)
 
-    user, cat, loc = await run_db_async(_validate)
+    cat, loc = await run_db_async(_validate)
 
     uploaded_items = []
     for f in files:

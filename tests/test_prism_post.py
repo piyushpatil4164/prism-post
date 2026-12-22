@@ -32,7 +32,8 @@ from app.backup import (  # noqa: E402
 from app.config import Settings, settings  # noqa: E402
 from app.database import db_session, get_connection, init_db, run_db, shutdown_db  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.security import rate_limiter  # noqa: E402
+from starlette.requests import Request as StarletteRequest
+from app.security import get_client_ip, rate_limiter  # noqa: E402
 
 
 def _make_png_bytes(color=(37, 99, 235)) -> bytes:
@@ -1157,6 +1158,255 @@ class PrismPostEndToEndTests(unittest.TestCase):
         with db_session(iso_db) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0], expected_posts)
         shutdown_db(iso_db)
+
+    def test_15_priority1_auth_guards_and_public_translation_abuse_protection(self):
+        from starlette.requests import Request
+
+        # Ensure anonymous client
+        self.client.post("/api/auth/logout")
+        rate_limiter.reset()
+
+        # 1. Unauthenticated POST /api/posts returns 401 BEFORE multipart form parsing
+        with patch.object(
+            Request,
+            "form",
+            side_effect=AssertionError("Request.form() must not be called for unauthenticated POST /api/posts"),
+        ):
+            unauth_post = self.client.post(
+                "/api/posts",
+                data={"caption": "Should fail before parsing"},
+                files=[("media", ("unauth.png", _make_png_bytes((220, 38, 38)), "image/png"))],
+            )
+            self.assertEqual(unauth_post.status_code, 401)
+            unauth_empty = self.client.post("/api/posts", json={})
+            self.assertEqual(unauth_empty.status_code, 401)
+
+        # 2. Unauthenticated AI category suggestion & duplicate detection return 401
+        unauth_sug = self.client.post(
+            "/api/ai/suggest-category",
+            json={"caption": "Heavy rain flooding in Vasai"},
+        )
+        self.assertEqual(unauth_sug.status_code, 401)
+        unauth_dup = self.client.post(
+            "/api/ai/check-duplicate",
+            json={"caption": "Water pipeline repair Boisar", "location_id": "loc-boisar", "category_id": "cat-issues"},
+        )
+        self.assertEqual(unauth_dup.status_code, 401)
+
+        # 3. Public visitor translation works for publicly accessible content
+        pub_tr = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.41"},
+            json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "hi"},
+        )
+        self.assertEqual(pub_tr.status_code, 200)
+        self.assertEqual(pub_tr.json()["target_language"], "hi")
+
+        # Unsupported target language returns 400
+        bad_lang = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.41"},
+            json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "xx"},
+        )
+        self.assertEqual(bad_lang.status_code, 400)
+
+        # Pending event cannot be translated by unauthenticated visitors (404)
+        pending_tr = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.41"},
+            json={"source_type": "event", "source_id": self.__class__.pending_event_id, "target_language": "hi"},
+        )
+        self.assertEqual(pending_tr.status_code, 404)
+
+        # Cache hit remains fast and does NOT trigger external generator or consume uncached budget
+        with patch("app.routes_ecosystem.generate_translation", side_effect=AssertionError("Should use cached translation")):
+            cached_tr = self.client.post(
+                "/api/translate",
+                headers={"x-forwarded-for": "198.51.100.42"},
+                json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "hi"},
+            )
+            self.assertEqual(cached_tr.status_code, 200)
+
+        # 4. Authenticated post creation, AI endpoints, and followers-only post protection
+        login = self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        self.assertEqual(login.status_code, 200)
+
+        auth_sug = self.client.post(
+            "/api/ai/suggest-category",
+            json={"caption": "Road traffic diversion near Vasai", "description": "Heavy bus delay"},
+        )
+        self.assertEqual(auth_sug.status_code, 200)
+        self.assertEqual(auth_sug.json()["suggested_category_id"], "cat-traffic")
+
+        auth_dup = self.client.post(
+            "/api/ai/check-duplicate",
+            json={"caption": "Water pipeline repair Boisar", "location_id": "loc-boisar", "category_id": "cat-issues"},
+        )
+        self.assertEqual(auth_dup.status_code, 200)
+
+        priv_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Followers only community update #boisar",
+                "description": "Internal coordination note",
+                "category_id": "cat-issues",
+                "location_id": "loc-boisar",
+                "visibility": "followers",
+            },
+            files=[("media", ("priv.png", _make_png_bytes((20, 184, 166)), "image/png"))],
+        )
+        self.assertEqual(priv_post.status_code, 201)
+        priv_id = priv_post.json()["post"]["id"]
+
+        # Log out and verify followers-only post cannot be translated by unauthenticated callers (403)
+        self.client.post("/api/auth/logout")
+        priv_tr = self.client.post(
+            "/api/translate",
+            headers={"x-forwarded-for": "198.51.100.43"},
+            json={"source_type": "post", "source_id": priv_id, "target_language": "mr"},
+        )
+        self.assertEqual(priv_tr.status_code, 403)
+
+        # 5. Abuse protection: uncached anonymous translations hit 429 + Retry-After after 8 cache misses
+        rate_limiter.reset()
+        try:
+            # Create 9 unique public posts as authenticated user to test 9 uncached anonymous translations
+            self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+            public_ids = []
+            for idx in range(9):
+                r_p = self.client.post(
+                    "/api/posts",
+                    data={
+                        "caption": f"Public translation test update {idx}",
+                        "category_id": "cat-other",
+                        "location_id": "loc-mumbai",
+                    },
+                )
+                self.assertEqual(r_p.status_code, 201)
+                public_ids.append(r_p.json()["post"]["id"])
+            self.client.post("/api/auth/logout")
+
+            statuses = []
+            for pid in public_ids:
+                tr_resp = self.client.post(
+                    "/api/translate",
+                    headers={"x-forwarded-for": "198.51.100.55"},
+                    json={"source_type": "post", "source_id": pid, "target_language": "mr"},
+                )
+                statuses.append(tr_resp.status_code)
+                if tr_resp.status_code == 429:
+                    self.assertIn("retry-after", tr_resp.headers)
+            self.assertEqual(statuses[:8], [200] * 8)
+            self.assertEqual(statuses[8], 429)
+        finally:
+            rate_limiter.reset()
+
+    def test_16_client_ip_spoofing_protection_and_rate_limit_identity(self):
+        def _fake_req(headers: dict[str, str], client_host: str | None = "100.64.0.1") -> StarletteRequest:
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/auth/login",
+                "headers": [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()],
+                "client": (client_host, 12345) if client_host is not None else None,
+            }
+            return StarletteRequest(scope)
+
+        # 1. Production runtime (Railway): trusts valid X-Real-IP (IPv4 & IPv6), rejects spoofed X-Forwarded-For
+        with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production"}):
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-real-ip": "203.0.113.10", "x-forwarded-for": "198.51.100.99"})),
+                "203.0.113.10",
+            )
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-real-ip": "2001:0db8:0000::1", "x-forwarded-for": "198.51.100.99"})),
+                "2001:db8::1",
+            )
+            # Missing X-Real-IP in production MUST NOT trust spoofed X-Forwarded-For
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-forwarded-for": "198.51.100.99"}, client_host="100.64.0.8")),
+                "100.64.0.8",
+            )
+            # TestClient peer ("testclient") without valid IP falls back to "unknown" in production
+            self.assertEqual(
+                get_client_ip(_fake_req({"x-forwarded-for": "198.51.100.99"}, client_host="testclient")),
+                "unknown",
+            )
+
+            # Invalid IPv4/IPv6, empty, malformed, and oversized X-Real-IP headers are rejected safely
+            bad_values = [
+                "",
+                "   ",
+                "999.999.999.999",
+                "1.2.3",
+                "203.0.113.10:8080",
+                "2001:db8:::1",
+                "[2001:db8::1]",
+                "fe80::1%eth0",
+                "not-an-ip-spoof",
+                "203.0.113.10, 198.51.100.1",
+                "203.0.113.10" + " " * 100,
+                "a" * 512,
+            ]
+            for bad in bad_values:
+                resolved = get_client_ip(_fake_req({"x-real-ip": bad}, client_host="100.64.0.9"))
+                self.assertEqual(resolved, "100.64.0.9", f"Expected fallback for invalid header {bad!r}")
+
+        # 2. Local development / TestClient fallback without Railway/prod environment
+        self.assertEqual(get_client_ip(_fake_req({}, client_host="testclient")), "testclient")
+        self.assertEqual(get_client_ip(_fake_req({}, client_host=None)), "unknown")
+        self.assertEqual(get_client_ip(_fake_req({"x-real-ip": "invalid-local"}, client_host="testclient")), "testclient")
+        self.assertEqual(
+            get_client_ip(_fake_req({"x-forwarded-for": "not-an-ip"}, client_host="testclient")),
+            "testclient",
+        )
+        self.assertEqual(
+            get_client_ip(_fake_req({"x-forwarded-for": "198.51.100.10," * 60}, client_host="testclient")),
+            "testclient",
+        )
+
+        # 3. End-to-end production-mode rate limit consistency across auth, translate, translate_miss_anon, and write
+        rate_limiter.reset()
+        try:
+            with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production", "PRISM_BASE_URL": "https://prism.example"}):
+                self.client.post("/api/auth/logout")
+                # Spoofing different X-Forwarded-For values while holding X-Real-IP constant STILL hits 429 on auth
+                auth_statuses = []
+                for idx in range(16):
+                    r = self.client.post(
+                        "/api/auth/login",
+                        headers={"x-real-ip": "203.0.113.77", "x-forwarded-for": f"198.51.100.{idx + 1}"},
+                        json={"identifier": "nonexistent@example.com", "password": "WrongPassword123"},
+                    )
+                    auth_statuses.append(r.status_code)
+                self.assertIn(429, auth_statuses)
+
+                # Verify translation + write limiters key on the exact normalized X-Real-IP (not spoofed X-Forwarded-For)
+                rate_limiter.reset()
+                norm_v6 = "2001:db8::55"
+                r_tr = self.client.post(
+                    "/api/translate",
+                    headers={"x-real-ip": "2001:0db8::55", "x-forwarded-for": "198.51.100.200"},
+                    json={"source_type": "post", "source_id": self.__class__.created_post_id, "target_language": "en"},
+                )
+                self.assertEqual(r_tr.status_code, 200)
+                self.assertIn(f"translate:{norm_v6}", rate_limiter._hits)
+                self.assertIn(f"translate_miss_anon:{norm_v6}", rate_limiter._hits)
+                self.assertNotIn("translate:198.51.100.200", rate_limiter._hits)
+
+                # Write limiter (/api/posts) also keys on normalized X-Real-IP and never stores malformed header strings
+                r_wr = self.client.post(
+                    "/api/posts",
+                    headers={"x-real-ip": "spoofed_garbage_key", "x-forwarded-for": "198.51.100.201"},
+                    json={},
+                )
+                self.assertEqual(r_wr.status_code, 401)
+                self.assertIn("write:127.0.0.1", rate_limiter._hits)
+                for k in rate_limiter._hits.keys():
+                    self.assertNotIn("spoofed_garbage_key", k)
+                    self.assertNotIn("198.51.100.201", k)
+        finally:
+            rate_limiter.reset()
 
 
 if __name__ == "__main__":

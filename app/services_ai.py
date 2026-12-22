@@ -302,6 +302,60 @@ async def answer_story_context(conn: Any, story_id: str, question: str) -> dict[
     }
 
 
+async def generate_translation(title: str, body: str, target_lang: str) -> tuple[str, str, str]:
+    """Translate bounded title/body into target_lang via LLM/Translate API or deterministic fallback."""
+    if target_lang not in {"en", "hi", "mr"}:
+        target_lang = "en"
+
+    safe_title = (title or "")[:300]
+    safe_body = (body or "")[:4000]
+    lang_name = LANG_NAMES[target_lang]
+    llm_out, provider = await _call_llm(
+        f"Translate the following news headline and description accurately into {lang_name}. "
+        "Return strict JSON with keys 'title' and 'body'.",
+        json.dumps({"title": safe_title, "body": safe_body}, ensure_ascii=False),
+    )
+
+    t_title = safe_title
+    t_body = safe_body
+    if llm_out:
+        try:
+            parsed = json.loads(llm_out)
+            t_title = str(parsed.get("title", safe_title))
+            t_body = str(parsed.get("body", safe_body))
+        except Exception:
+            t_title = llm_out[:280]
+            t_body = safe_body
+    elif settings.TRANSLATE_API_URL:
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                r1 = await client.post(settings.TRANSLATE_API_URL, json={"q": safe_title, "source": "auto", "target": target_lang})
+                r2 = await client.post(settings.TRANSLATE_API_URL, json={"q": safe_body, "source": "auto", "target": target_lang}) if safe_body else None
+                if r1.status_code == 200:
+                    t_title = r1.json().get("translatedText", safe_title)
+                    if r2 and r2.status_code == 200:
+                        t_body = r2.json().get("translatedText", safe_body)
+                    provider = "translate_api"
+        except Exception:
+            pass
+
+    if provider == "extractive_local":
+        # Local phrase substitution fallback + transparent label when external translation API is not configured
+        phrase_dict = LOCAL_PHRASE_MAP.get(target_lang, {})
+
+        def _sub(txt: str) -> str:
+            out = txt
+            for en_k, tr_v in phrase_dict.items():
+                out = re.sub(rf"\b{re.escape(en_k)}\b", tr_v, out, flags=re.IGNORECASE)
+            return out
+
+        t_title = f"[{lang_name} Preview] {_sub(safe_title)}"
+        t_body = _sub(safe_body) if safe_body else ""
+        provider = "local_fallback"
+
+    return t_title, t_body, provider
+
+
 async def translate_content(
     conn: Any, source_type: str, source_id: str, title: str, body: str, target_lang: str
 ) -> dict[str, Any]:
@@ -315,47 +369,7 @@ async def translate_content(
     if cached:
         return dict(cached)
 
-    lang_name = LANG_NAMES[target_lang]
-    llm_out, provider = await _call_llm(
-        f"Translate the following news headline and description accurately into {lang_name}. "
-        "Return strict JSON with keys 'title' and 'body'.",
-        json.dumps({"title": title, "body": body}, ensure_ascii=False),
-    )
-
-    t_title = title
-    t_body = body
-    if llm_out:
-        try:
-            parsed = json.loads(llm_out)
-            t_title = str(parsed.get("title", title))
-            t_body = str(parsed.get("body", body))
-        except Exception:
-            t_title = llm_out[:280]
-            t_body = body
-    elif settings.TRANSLATE_API_URL:
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                r1 = await client.post(settings.TRANSLATE_API_URL, json={"q": title, "source": "auto", "target": target_lang})
-                r2 = await client.post(settings.TRANSLATE_API_URL, json={"q": body, "source": "auto", "target": target_lang}) if body else None
-                if r1.status_code == 200:
-                    t_title = r1.json().get("translatedText", title)
-                    if r2 and r2.status_code == 200:
-                        t_body = r2.json().get("translatedText", body)
-                    provider = "translate_api"
-        except Exception:
-            pass
-
-    if provider == "extractive_local":
-        # Local phrase substitution fallback + transparent label when external translation API is not configured
-        phrase_dict = LOCAL_PHRASE_MAP.get(target_lang, {})
-        def _sub(txt: str) -> str:
-            out = txt
-            for en_k, tr_v in phrase_dict.items():
-                out = re.sub(rf"\b{re.escape(en_k)}\b", tr_v, out, flags=re.IGNORECASE)
-            return out
-        t_title = f"[{lang_name} Preview] {_sub(title)}"
-        t_body = _sub(body) if body else ""
-        provider = "local_fallback"
+    t_title, t_body, provider = await generate_translation(title, body, target_lang)
 
     tid = new_id()
     conn.execute(

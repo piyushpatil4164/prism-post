@@ -24,7 +24,7 @@ from app.routes_ecosystem import ecosystem_routes
 from app.routes_posts import post_routes
 from app.routes_social import social_routes
 from app.routes_users import user_routes
-from app.security import CSRF_COOKIE_NAME, is_rate_limit_enabled, rate_limiter
+from app.security import CSRF_COOKIE_NAME, get_client_ip, is_rate_limit_enabled, rate_limiter
 
 logger = logging.getLogger("prism_post")
 if not logging.getLogger().handlers:
@@ -100,8 +100,7 @@ class SecurityAndHardeningMiddleware:
 
         # 2. Sliding-window rate limiting on auth & sensitive mutations
         if is_rate_limit_enabled() and method in {"POST", "PUT", "PATCH", "DELETE"}:
-            fwd_for = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
-            client_ip = fwd_for or (request.client.host if request.client else "unknown")
+            client_ip = get_client_ip(request)
             if path in _AUTH_RATE_PATHS:
                 allowed, retry_after = rate_limiter.check(f"auth:{client_ip}", limit=15, window_seconds=60)
                 if not allowed:
@@ -112,7 +111,17 @@ class SecurityAndHardeningMiddleware:
                     )
                     await resp(scope, receive, send)
                     return
-            elif path in {"/api/posts", "/api/reports", "/api/translate"} or path.startswith("/api/ai/") or path.endswith("/messages"):
+            elif path == "/api/translate":
+                allowed, retry_after = rate_limiter.check(f"translate:{client_ip}", limit=20, window_seconds=60)
+                if not allowed:
+                    resp = JSONResponse(
+                        {"detail": "Translation rate limit exceeded. Please slow down and try again."},
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    await resp(scope, receive, send)
+                    return
+            elif path in {"/api/posts", "/api/reports"} or path.startswith("/api/ai/") or path.endswith("/messages"):
                 allowed, retry_after = rate_limiter.check(f"write:{client_ip}", limit=40, window_seconds=60)
                 if not allowed:
                     resp = JSONResponse(
