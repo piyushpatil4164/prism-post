@@ -7,7 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from app.backup import create_backup, list_backups
+from app.backup import BackupLockedError, InsufficientDiskSpaceError, create_backup, get_backup_health, list_backups
 from app.database import db_session, new_id, rows_to_dicts, run_db_async
 from app.security import require_role, utc_now_iso
 from app.utils import create_notification, enrich_posts, recompute_reputation
@@ -49,6 +49,9 @@ async def admin_overview(request: Request):
             "pending_evidence": conn.execute("SELECT COUNT(*) AS c FROM verification_records WHERE status = 'pending'").fetchone()["c"],
             "pending_appeals": conn.execute("SELECT COUNT(*) AS c FROM moderation_appeals WHERE status = 'pending'").fetchone()["c"],
         }
+        bk = get_backup_health()
+        stats["backups_count"] = bk["backups_count"]
+        stats["backup_health"] = bk["health"]
         top_locations = rows_to_dicts(
             conn.execute(
                 """
@@ -675,12 +678,18 @@ async def admin_platform_settings(request: Request):
 async def admin_list_backups(request: Request):
     await run_db_async(lambda conn: require_role(conn, request, {"admin"}))
     backups = await anyio.to_thread.run_sync(list_backups)
-    return JSONResponse({"backups": backups})
+    health = await anyio.to_thread.run_sync(get_backup_health)
+    return JSONResponse({"backups": backups, "health": health})
 
 
 async def admin_create_backup(request: Request):
     actor = await run_db_async(lambda conn: require_role(conn, request, {"admin"}))
-    info = await anyio.to_thread.run_sync(create_backup)
+    try:
+        info = await anyio.to_thread.run_sync(create_backup)
+    except BackupLockedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except InsufficientDiskSpaceError as exc:
+        raise HTTPException(status_code=507, detail=str(exc))
     await run_db_async(
         lambda conn: _log_mod_action(conn, actor["id"], "system", "database", "create_backup", info["filename"])
     )

@@ -87,6 +87,22 @@ class Settings:
     ALLOWED_IMAGE_MIMES: set[str] = {"image/jpeg", "image/png", "image/webp", "image/gif"}
     ALLOWED_VIDEO_MIMES: set[str] = {"video/mp4", "video/webm", "video/quicktime"}
 
+    # Automated SQLite backup & storage protection defaults (conservative for 500 MB volume)
+    AUTO_BACKUP_ENABLED: bool = os.getenv("PRISM_AUTO_BACKUP_ENABLED", "1").strip().lower() in {"1", "true", "yes"}
+    BACKUP_INTERVAL_HOURS: float = max(float(os.getenv("PRISM_BACKUP_INTERVAL_HOURS", "24")), 1.0)
+    BACKUP_COOLDOWN_HOURS: float = max(float(os.getenv("PRISM_BACKUP_COOLDOWN_HOURS", "20")), 0.0)
+    BACKUP_RETENTION_COUNT: int = max(int(os.getenv("PRISM_BACKUP_RETENTION_COUNT", "7")), 1)
+    BACKUP_MAX_TOTAL_MB: int = max(int(os.getenv("PRISM_BACKUP_MAX_TOTAL_MB", "100")), 1)
+    BACKUP_MIN_FREE_MB: int = max(int(os.getenv("PRISM_BACKUP_MIN_FREE_MB", "32")), 1)
+    PRE_RESTORE_RETENTION_COUNT: int = max(int(os.getenv("PRISM_PRE_RESTORE_RETENTION_COUNT", "2")), 1)
+    BACKUP_STARTUP_DELAY_SECONDS: float = max(float(os.getenv("PRISM_BACKUP_STARTUP_DELAY_SECONDS", "30")), 0.0)
+
+    def is_auto_backup_enabled(self) -> bool:
+        raw = os.getenv("PRISM_AUTO_BACKUP_ENABLED")
+        if raw is not None:
+            return raw.strip().lower() in {"1", "true", "yes"}
+        return bool(self.AUTO_BACKUP_ENABLED)
+
     # Bootstrap admin credentials (PRISM_ADMIN_PASSWORD must be supplied via env on fresh DB)
     ADMIN_EMAIL: str = os.getenv("PRISM_ADMIN_EMAIL", "admin@prismpost.org")
     ADMIN_USERNAME: str = os.getenv("PRISM_ADMIN_USERNAME", "prism_admin")

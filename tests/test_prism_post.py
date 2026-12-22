@@ -18,7 +18,17 @@ os.environ["PRISM_DB_PATH"] = str(Path(_TMP_DIR.name) / "test_prism.db")
 os.environ["PRISM_UPLOADS_DIR"] = str(Path(_TMP_DIR.name) / "uploads")
 os.environ.setdefault("PRISM_ADMIN_PASSWORD", "TestAdmin!2026")
 
-from app.backup import create_backup, list_backups, restore_backup, verify_sqlite_file  # noqa: E402
+from app.backup import (  # noqa: E402
+    BackupLockedError,
+    InsufficientDiskSpaceError,
+    _enforce_retention_and_quota,
+    create_backup,
+    get_backup_health,
+    list_backups,
+    restore_backup,
+    run_scheduled_backup_if_due,
+    verify_sqlite_file,
+)
 from app.config import Settings, settings  # noqa: E402
 from app.database import db_session, get_connection, init_db, run_db, shutdown_db  # noqa: E402
 from app.main import create_app  # noqa: E402
@@ -1013,6 +1023,140 @@ class PrismPostEndToEndTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/users/ananya_palghar").status_code, 200)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 2000.0)
+
+    def test_14_automated_backup_scheduling_quota_lock_and_monitoring(self):
+        import json
+        import shutil
+        from collections import namedtuple
+        from datetime import datetime, timedelta, timezone
+
+        iso_root = Path(_TMP_DIR.name) / "auto_backup_iso"
+        iso_root.mkdir(exist_ok=True)
+        iso_db = iso_root / "isolated.db"
+        iso_bk_dir = iso_root / "backups"
+        init_db(iso_db, seed_demo=True)
+
+        # 1. Before any backup runs, health on isolated DB is 'never_run', while public /api/health stays 200 OK
+        h0 = get_backup_health(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertEqual(h0["health"], "never_run")
+        with patch("app.main.get_backup_health", return_value={"health": "never_run"}):
+            pub_h = self.client.get("/api/health")
+            self.assertEqual(pub_h.status_code, 200)
+            self.assertEqual(pub_h.json()["status"], "ok")
+            self.assertEqual(pub_h.json()["backup"], "never_run")
+
+        # 2. First scheduled run succeeds and writes persistent status
+        r1 = run_scheduled_backup_if_due(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertFalse(r1.get("skipped"))
+        self.assertEqual(r1["integrity"], "ok")
+        first_file = Path(r1["backup_path"])
+        self.assertTrue(first_file.is_file())
+        status_after = get_backup_health(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertEqual(status_after["health"], "ok")
+        self.assertEqual(status_after["consecutive_failures"], 0)
+        self.assertEqual(status_after["backups_count"], 1)
+
+        # 3. Immediate second scheduled run is skipped by cooldown
+        r2 = run_scheduled_backup_if_due(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertTrue(r2["skipped"])
+        self.assertEqual(r2["reason"], "cooldown")
+        self.assertEqual(len(list_backups(db_path=iso_db, backups_dir=iso_bk_dir)), 1)
+
+        # 4. Concurrent backup prevention via active lockfile
+        lock_file = iso_bk_dir / ".backup.lock"
+        lock_file.write_text("pid=999999\n", encoding="utf-8")
+        try:
+            with self.assertRaises(BackupLockedError):
+                create_backup(db_path=iso_db, backups_dir=iso_bk_dir)
+            r_locked = run_scheduled_backup_if_due(db_path=iso_db, backups_dir=iso_bk_dir)
+            self.assertTrue(r_locked["skipped"])
+            self.assertEqual(r_locked["reason"], "locked")
+        finally:
+            lock_file.unlink(missing_ok=True)
+
+        # Stale lockfile (>1h old) is safely reclaimed
+        lock_file.write_text("pid=888888\n", encoding="utf-8")
+        stale_ts = time.time() - 7200
+        os.utime(lock_file, (stale_ts, stale_ts))
+        r_reclaimed = create_backup(db_path=iso_db, backups_dir=iso_bk_dir, keep=7)
+        self.assertEqual(r_reclaimed["integrity"], "ok")
+        self.assertFalse(lock_file.exists())
+
+        # 5. Insufficient disk space fails safely, emits ERROR log, tracks failure count, and preserves valid backups
+        DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+        before_files = list_backups(db_path=iso_db, backups_dir=iso_bk_dir)
+        with patch("app.backup.shutil.disk_usage", return_value=DiskUsage(500 * 1024 * 1024, 499 * 1024 * 1024, 1024 * 1024)):
+            with self.assertLogs("prism_post.backup", level="ERROR") as log_ctx:
+                with self.assertRaises(InsufficientDiskSpaceError):
+                    create_backup(db_path=iso_db, backups_dir=iso_bk_dir, min_free_mb=32)
+        self.assertTrue(any("Insufficient free disk space" in msg for msg in log_ctx.output))
+
+        err_health = get_backup_health(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertEqual(err_health["health"], "error")
+        self.assertEqual(err_health["consecutive_failures"], 1)
+        self.assertIn("Insufficient free disk space", err_health["last_error"])
+        # Existing valid backups and active DB remain intact
+        self.assertEqual(len(list_backups(db_path=iso_db, backups_dir=iso_bk_dir)), len(before_files))
+        verify_sqlite_file(iso_db)
+        # Public /api/health still returns HTTP 200 even when backup health reports 'error'
+        with patch("app.main.get_backup_health", return_value={"health": "error"}):
+            pub_h_err = self.client.get("/api/health")
+            self.assertEqual(pub_h_err.status_code, 200)
+            self.assertEqual(pub_h_err.json()["status"], "ok")
+            self.assertEqual(pub_h_err.json()["backup"], "error")
+
+        # 6. Admin backup monitoring endpoint reports detailed health metrics
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        adm_bks = self.client.get("/api/admin/backups")
+        self.assertEqual(adm_bks.status_code, 200)
+        adm_json = adm_bks.json()
+        self.assertIn("health", adm_json)
+        self.assertIn("disk_free_bytes", adm_json["health"])
+        self.assertIn("backups_total_bytes", adm_json["health"])
+
+        # 7. Retention, byte-quota protection (never deletes last valid backup), orphan .tmp & old .pre_restore cleanup
+        orphan_tmp = iso_bk_dir / ".prism_post_orphan.db.tmp"
+        orphan_tmp.write_bytes(b"incomplete")
+        os.utime(orphan_tmp, (stale_ts, stale_ts))
+
+        old_pr1 = iso_root / f"{iso_db.stem}.pre_restore_20260101T000001Z.db"
+        old_pr2 = iso_root / f"{iso_db.stem}.pre_restore_20260101T000002Z.db"
+        old_pr3 = iso_root / f"{iso_db.stem}.pre_restore_20260101T000003Z.db"
+        for idx_pr, p_pr in enumerate((old_pr1, old_pr2, old_pr3), start=1):
+            p_pr.write_bytes(b"snap")
+            t_pr = time.time() - 100 + idx_pr
+            os.utime(p_pr, (t_pr, t_pr))
+
+        # Backdate status >24h to test scheduled run after cooldown expiry
+        status_path = iso_bk_dir / "backup_status.json"
+        st_payload = json.loads(status_path.read_text(encoding="utf-8"))
+        st_payload["last_success_at"] = (datetime.now(timezone.utc) - timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        status_path.write_text(json.dumps(st_payload), encoding="utf-8")
+
+        r3 = run_scheduled_backup_if_due(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertFalse(r3.get("skipped"))
+        self.assertFalse(orphan_tmp.exists())
+        remaining_prs = sorted(iso_root.glob(f"{iso_db.stem}.pre_restore_*.db"))
+        self.assertEqual(len(remaining_prs), 2)
+        self.assertFalse(old_pr1.exists())
+
+        # Quota tighter than 1 backup MUST still preserve at least 1 valid backup
+        _enforce_retention_and_quota(iso_bk_dir, keep=7, max_total_bytes=1024, protected_path=Path(r3["backup_path"]))
+        post_quota = list_backups(db_path=iso_db, backups_dir=iso_bk_dir)
+        self.assertEqual(len(post_quota), 1)
+        self.assertEqual(post_quota[0]["filename"], r3["filename"])
+
+        # 8. Recovery drill on isolated DB + integrity check
+        with db_session(iso_db) as conn:
+            expected_posts = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+            conn.execute("DELETE FROM posts")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0], 0)
+        rest = restore_backup(Path(r3["backup_path"]), target_db_path=iso_db, create_safety_copy=True)
+        self.assertTrue(rest["restored"])
+        self.assertEqual(rest["integrity"], "ok")
+        with db_session(iso_db) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0], expected_posts)
+        shutdown_db(iso_db)
 
 
 if __name__ == "__main__":
