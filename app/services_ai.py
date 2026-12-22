@@ -1,4 +1,6 @@
+import hashlib
 import json
+import logging
 import re
 from typing import Any
 
@@ -6,6 +8,19 @@ import httpx
 
 from app.config import settings
 from app.database import new_id
+
+logger = logging.getLogger("prism_post.ai")
+
+_LLM_TIMEOUT_SECONDS = 12.0
+_LLM_MAX_TOKENS = 400
+_MAX_PROMPT_CHARS = 7000
+MAX_STORY_CONTEXT_UPDATES = 15
+MAX_STORY_CONTEXT_CHARS = 5000
+MAX_STORY_QUESTION_CHARS = 500
+AI_SUMMARY_DISCLAIMER = (
+    "AI-generated summary based strictly on submitted updates. "
+    "Check individual update badges for verification status."
+)
 
 STOPWORDS = {
     "the", "a", "an", "and", "or", "in", "on", "at", "to", "for", "of", "is", "are",
@@ -50,47 +65,49 @@ def _tokenize(text: str) -> set[str]:
 
 async def _call_llm(system_prompt: str, user_prompt: str) -> tuple[str | None, str]:
     """Call Groq or OpenAI-compatible API if configured; otherwise return (None, 'local')."""
+    bounded_user_prompt = (user_prompt or "")[:_MAX_PROMPT_CHARS]
+    providers: list[tuple[str, str, str, str]] = []
     if settings.GROQ_API_KEY:
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                r = await client.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.GROQ_API_KEY}"},
-                    json={
-                        "model": settings.AI_MODEL,
-                        "messages": [
-                            {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
-                        ],
-                        "temperature": 0.2,
-                        "max_tokens": 450,
-                    },
-                )
-                if r.status_code == 200:
-                    return r.json()["choices"][0]["message"]["content"].strip(), "groq"
-        except Exception:
-            pass
-
+        providers.append(
+            ("groq", "https://api.groq.com/openai/v1/chat/completions", settings.GROQ_API_KEY, settings.AI_MODEL)
+        )
     if settings.OPENAI_API_KEY:
+        providers.append(
+            ("openai", "https://api.openai.com/v1/chat/completions", settings.OPENAI_API_KEY, "gpt-4o-mini")
+        )
+
+    for provider_name, url, api_key, model_name in providers:
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=_LLM_TIMEOUT_SECONDS) as client:
                 r = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
+                    url,
+                    headers={"Authorization": f"Bearer {api_key}"},
                     json={
-                        "model": "gpt-4o-mini",
+                        "model": model_name,
                         "messages": [
                             {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
+                            {"role": "user", "content": bounded_user_prompt},
                         ],
                         "temperature": 0.2,
-                        "max_tokens": 450,
+                        "max_tokens": _LLM_MAX_TOKENS,
                     },
                 )
-                if r.status_code == 200:
-                    return r.json()["choices"][0]["message"]["content"].strip(), "openai"
-        except Exception:
-            pass
+            if r.status_code == 200:
+                data = r.json()
+                content = str(data["choices"][0]["message"]["content"]).strip()
+                if content:
+                    return content, provider_name
+                logger.warning("External LLM provider %s returned empty content; falling back", provider_name)
+            else:
+                logger.warning(
+                    "External LLM provider %s returned HTTP %s; falling back",
+                    provider_name,
+                    r.status_code,
+                )
+        except httpx.TimeoutException:
+            logger.warning("External LLM provider %s timed out after %.1fs; falling back", provider_name, _LLM_TIMEOUT_SECONDS)
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+            logger.warning("External LLM provider %s failed (%s); falling back", provider_name, type(exc).__name__)
 
     return None, "extractive_local"
 
@@ -175,32 +192,66 @@ def detect_duplicate_reports(
     }
 
 
-async def summarize_live_story(conn: Any, story_id: str, language: str = "en") -> dict[str, Any]:
-    story = conn.execute(
-        """
-        SELECT ls.*, l.name AS location_name, c.name AS category_name
-        FROM live_stories ls
-        JOIN locations l ON l.id = ls.location_id
-        JOIN categories c ON c.id = ls.category_id
-        WHERE ls.id = ? AND ls.is_removed = 0
-        """,
-        (story_id,),
-    ).fetchone()
-    if not story:
-        return {"error": "Story not found"}
+def compute_story_content_hash(story: dict[str, Any], updates: list[dict[str, Any]]) -> str:
+    """Compute a deterministic digest of story metadata and active updates for cache invalidation."""
+    payload = {
+        "title": story.get("title", ""),
+        "summary": story.get("summary", ""),
+        "status": story.get("status", ""),
+        "updates": [
+            [
+                u.get("id", ""),
+                u.get("verification_status", ""),
+                u.get("update_type", ""),
+                u.get("headline", ""),
+                u.get("body", ""),
+            ]
+            for u in updates
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
-    updates = conn.execute(
-        """
-        SELECT su.id, su.post_id, su.update_type, su.headline, su.body, su.verification_status, su.created_at,
-               u.username AS contributor_username
-        FROM story_updates su
-        JOIN users u ON u.id = su.contributor_id
-        WHERE su.story_id = ? AND su.is_removed = 0
-        ORDER BY su.created_at ASC
-        """,
-        (story_id,),
-    ).fetchall()
 
+def parse_cached_source_links(raw_json: str | None) -> list[dict[str, Any]]:
+    """Safely decode cached source_links JSON without failing on malformed cache rows."""
+    if not raw_json:
+        return []
+    try:
+        parsed = json.loads(raw_json)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+
+def _format_bounded_story_context(
+    updates: list[dict[str, Any]],
+    max_updates: int = MAX_STORY_CONTEXT_UPDATES,
+    max_chars: int = MAX_STORY_CONTEXT_CHARS,
+) -> str:
+    """Build a bounded chronological prompt context from the most recent active updates."""
+    recent = updates[-max_updates:] if len(updates) > max_updates else updates
+    lines: list[str] = []
+    used_chars = 0
+    for u in recent:
+        line = (
+            f"[{u['created_at']} | {u['verification_status']} | {u['update_type']}] "
+            f"{str(u['headline'])[:180]}: {str(u.get('body') or '')[:300]}"
+        )
+        if used_chars + len(line) + 1 > max_chars:
+            break
+        lines.append(line)
+        used_chars += len(line) + 1
+    return "\n".join(lines)
+
+
+async def generate_story_summary_payload(
+    story: dict[str, Any],
+    updates: list[dict[str, Any]],
+    language: str = "en",
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Generate a Live Story summary without holding any database connection open."""
+    story_id = story["id"]
     source_links = [
         {
             "update_id": u["id"],
@@ -210,59 +261,34 @@ async def summarize_live_story(conn: Any, story_id: str, language: str = "en") -
             "created_at": u["created_at"],
             "url": f"#post/{u['post_id']}" if u["post_id"] else f"#stories/{story_id}",
         }
-        for u in updates
+        for u in updates[-MAX_STORY_CONTEXT_UPDATES:]
     ]
 
-    context_lines = [
-        f"[{u['created_at']} | {u['verification_status']} | {u['update_type']}] {u['headline']}: {u['body']}"
-        for u in updates
-    ]
+    context_block = _format_bounded_story_context(updates)
     lang_label = LANG_NAMES.get(language, "English")
     llm_text, provider = await _call_llm(
         f"You are an objective news assistant for Prism Post. Summarize strictly from the provided updates in {lang_label}. "
         "Do NOT invent facts or claim unverified reports are verified. Note what is Verified vs Community Submitted.",
-        f"Story: {story['title']} ({story['location_name']} - {story['category_name']})\nUpdates:\n" + "\n".join(context_lines),
+        f"Story: {str(story['title'])[:200]} ({story['location_name']} - {story['category_name']})\nUpdates:\n{context_block}",
     )
 
     if not llm_text:
         verified_cnt = sum(1 for u in updates if u["verification_status"] == "verified")
         comm_cnt = len(updates) - verified_cnt
-        bullets = [f"- {u['headline']} ({u['verification_status'].replace('_', ' ')})" for u in updates[:5]]
+        bullets = [f"- {str(u['headline'])[:160]} ({u['verification_status'].replace('_', ' ')})" for u in updates[-5:]]
         llm_text = (
             f"AI Extractive Summary ({story['location_name']} · {len(updates)} updates: "
             f"{verified_cnt} verified, {comm_cnt} community/other):\n" + ("\n".join(bullets) if bullets else story["summary"])
         )
 
-    conn.execute(
-        """
-        INSERT INTO ai_summaries (id, target_type, target_id, language, summary_text, source_links_json, provider)
-        VALUES (?, 'story', ?, ?, ?, ?, ?)
-        ON CONFLICT(target_type, target_id, language) DO UPDATE SET
-            summary_text = excluded.summary_text,
-            source_links_json = excluded.source_links_json,
-            provider = excluded.provider,
-            created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-        """,
-        (new_id(), story_id, language, llm_text, json.dumps(source_links), provider),
-    )
-    return {
-        "summary": llm_text,
-        "provider": provider,
-        "ai_disclaimer": "AI-generated summary based strictly on submitted updates. Check individual update badges for verification status.",
-        "source_links": source_links,
-    }
+    return llm_text, provider, source_links
 
 
-async def answer_story_context(conn: Any, story_id: str, question: str) -> dict[str, Any]:
-    updates = conn.execute(
-        """
-        SELECT id, post_id, headline, body, verification_status, created_at
-        FROM story_updates
-        WHERE story_id = ? AND is_removed = 0
-        ORDER BY created_at ASC
-        """,
-        (story_id,),
-    ).fetchall()
+async def generate_story_answer_payload(
+    updates: list[dict[str, Any]],
+    question: str,
+) -> dict[str, Any]:
+    """Answer a bounded reader question using active story updates without holding any DB connection."""
     if not updates:
         return {
             "answer": "No updates are available yet for this story to answer your question.",
@@ -270,8 +296,9 @@ async def answer_story_context(conn: Any, story_id: str, question: str) -> dict[
             "citations": [],
         }
 
-    q_tokens = _tokenize(question)
-    scored = []
+    q_clean = question.strip()[:MAX_STORY_QUESTION_CHARS]
+    q_tokens = _tokenize(q_clean)
+    scored: list[tuple[int, dict[str, Any]]] = []
     for u in updates:
         u_tokens = _tokenize(f"{u['headline']} {u['body']}")
         overlap = len(q_tokens & u_tokens)
@@ -279,17 +306,24 @@ async def answer_story_context(conn: Any, story_id: str, question: str) -> dict[
     scored.sort(key=lambda x: x[0], reverse=True)
     top = [item for _, item in scored[:3]]
 
-    context = "\n".join(
-        f"[{u['created_at']} | {u['verification_status']}] {u['headline']}: {u['body']}"
-        for u in updates
-    )
+    selected_ids = {u["id"] for u in top}
+    context_updates = list(top)
+    for u in reversed(updates):
+        if len(context_updates) >= MAX_STORY_CONTEXT_UPDATES:
+            break
+        if u["id"] not in selected_ids:
+            context_updates.append(u)
+            selected_ids.add(u["id"])
+    context_updates.sort(key=lambda u: u.get("created_at", ""))
+
+    context = _format_bounded_story_context(context_updates)
     llm_answer, provider = await _call_llm(
         "Answer the reader's question using ONLY the provided Prism Post story updates. "
         "If the updates don't contain the answer, say so clearly. Never invent facts or declare unverified claims verified.",
-        f"Story Updates:\n{context}\n\nQuestion: {question}",
+        f"Story Updates:\n{context}\n\nQuestion: {q_clean}",
     )
     if not llm_answer:
-        snippets = "; ".join(f"{u['headline']} ({u['verification_status'].replace('_', ' ')})" for u in top)
+        snippets = "; ".join(f"{str(u['headline'])[:140]} ({u['verification_status'].replace('_', ' ')})" for u in top)
         llm_answer = f"Based on the available story updates: {snippets}."
 
     return {

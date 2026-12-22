@@ -1,3 +1,5 @@
+import asyncio
+import json
 import re
 from typing import Any
 
@@ -9,11 +11,15 @@ from starlette.routing import Route
 from app.database import db_session, new_id, rows_to_dicts, run_db_async
 from app.security import get_client_ip, get_current_user, is_rate_limit_enabled, rate_limiter, require_role, require_user, utc_now_iso
 from app.services_ai import (
-    answer_story_context,
+    AI_SUMMARY_DISCLAIMER,
+    MAX_STORY_QUESTION_CHARS,
+    compute_story_content_hash,
     detect_duplicate_reports,
+    generate_story_answer_payload,
+    generate_story_summary_payload,
     generate_translation,
+    parse_cached_source_links,
     suggest_category,
-    summarize_live_story,
 )
 from app.utils import (
     VALID_VERIFICATION_STATUSES,
@@ -305,28 +311,222 @@ async def toggle_story_save(request: Request):
         return JSONResponse({"saved": False})
 
 
+_story_summary_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+
+def _get_story_summary_lock(story_id: str, language: str) -> asyncio.Lock:
+    if len(_story_summary_locks) > 512:
+        stale = [k for k, lk in _story_summary_locks.items() if not lk.locked()]
+        for k in stale:
+            _story_summary_locks.pop(k, None)
+    key = (story_id, language)
+    lock = _story_summary_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _story_summary_locks[key] = lock
+    return lock
+
+
+async def _parse_optional_json_object(request: Request, allow_empty: bool = False) -> dict[str, Any]:
+    raw_body = await request.body()
+    if not raw_body or not raw_body.strip():
+        if allow_empty:
+            return {}
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    try:
+        parsed = json.loads(raw_body)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body.")
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+    return parsed
+
+
+def _check_story_ai_rate_limit(
+    request: Request,
+    viewer_id: str | None,
+    anon_prefix: str,
+    anon_limit: int,
+    user_prefix: str,
+    user_limit: int,
+) -> JSONResponse | None:
+    if not is_rate_limit_enabled():
+        return None
+    if viewer_id:
+        allowed, retry_after = rate_limiter.check(f"{user_prefix}:{viewer_id}", limit=user_limit, window_seconds=60)
+    else:
+        client_ip = get_client_ip(request)
+        allowed, retry_after = rate_limiter.check(f"{anon_prefix}:{client_ip}", limit=anon_limit, window_seconds=60)
+    if not allowed:
+        return JSONResponse(
+            {"detail": "AI assistant rate limit exceeded. Please wait before sending more requests."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    return None
+
+
+def _load_story_summary_state(conn: Any, request: Request, story_id: str, lang: str) -> dict[str, Any]:
+    viewer = get_current_user(conn, request)
+    story = conn.execute(
+        """
+        SELECT ls.*, l.name AS location_name, c.name AS category_name
+        FROM live_stories ls
+        JOIN locations l ON l.id = ls.location_id
+        JOIN categories c ON c.id = ls.category_id
+        WHERE ls.id = ? AND ls.is_removed = 0
+        """,
+        (story_id,),
+    ).fetchone()
+    if not story:
+        raise HTTPException(status_code=404, detail="Story not found")
+
+    updates = rows_to_dicts(
+        conn.execute(
+            """
+            SELECT su.id, su.post_id, su.update_type, su.headline, su.body, su.verification_status, su.created_at
+            FROM story_updates su
+            WHERE su.story_id = ? AND su.is_removed = 0
+            ORDER BY su.created_at ASC
+            """,
+            (story_id,),
+        ).fetchall()
+    )
+    story_dict = dict(story)
+    content_hash = compute_story_content_hash(story_dict, updates)
+    cached_row = conn.execute(
+        "SELECT * FROM ai_summaries WHERE target_type = 'story' AND target_id = ? AND language = ?",
+        (story_id, lang),
+    ).fetchone()
+
+    cached_payload = None
+    if cached_row and cached_row["content_hash"] == content_hash:
+        cached_payload = {
+            "summary": cached_row["summary_text"],
+            "provider": cached_row["provider"],
+            "ai_disclaimer": AI_SUMMARY_DISCLAIMER,
+            "source_links": parse_cached_source_links(cached_row["source_links_json"]),
+            "cached": True,
+        }
+
+    return {
+        "viewer_id": viewer["id"] if viewer else None,
+        "story": story_dict,
+        "updates": updates,
+        "content_hash": content_hash,
+        "cached": cached_payload,
+    }
+
+
 async def story_ai_summary(request: Request):
     sid = request.path_params["story_id"]
-    body = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
-    lang = str(body.get("language", "en")).lower()
-    with db_session() as conn:
-        res = await summarize_live_story(conn, sid, lang)
-        if "error" in res:
-            raise HTTPException(status_code=404, detail=res["error"])
-        return JSONResponse(res)
+    body = await _parse_optional_json_object(request, allow_empty=True)
+    raw_lang = body.get("language", "en")
+    if not isinstance(raw_lang, str):
+        raise HTTPException(status_code=400, detail="Language must be a string.")
+    lang = raw_lang.strip().lower() or "en"
+    if lang not in {"en", "hi", "mr"}:
+        raise HTTPException(status_code=400, detail="Unsupported language. Supported: en, hi, mr.")
+
+    state = await run_db_async(_load_story_summary_state, request, sid, lang)
+    if state["cached"] is not None:
+        return JSONResponse(state["cached"])
+
+    lock = _get_story_summary_lock(sid, lang)
+    async with lock:
+        # Re-check cache after acquiring per-(story, language) lock to avoid duplicate LLM calls
+        state = await run_db_async(_load_story_summary_state, request, sid, lang)
+        if state["cached"] is not None:
+            return JSONResponse(state["cached"])
+
+        limited = _check_story_ai_rate_limit(
+            request,
+            state["viewer_id"],
+            anon_prefix="story_ai_sum_anon",
+            anon_limit=6,
+            user_prefix="story_ai_sum_user",
+            user_limit=12,
+        )
+        if limited is not None:
+            return limited
+
+        summary_text, provider, source_links = await generate_story_summary_payload(
+            state["story"], state["updates"], lang
+        )
+        content_hash = state["content_hash"]
+
+        def _save_summary(conn: Any) -> dict[str, Any]:
+            conn.execute(
+                """
+                INSERT INTO ai_summaries (
+                    id, target_type, target_id, language, summary_text, source_links_json, provider, content_hash
+                ) VALUES (?, 'story', ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(target_type, target_id, language) DO UPDATE SET
+                    summary_text = excluded.summary_text,
+                    source_links_json = excluded.source_links_json,
+                    provider = excluded.provider,
+                    content_hash = excluded.content_hash,
+                    created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                """,
+                (new_id(), sid, lang, summary_text, json.dumps(source_links), provider, content_hash),
+            )
+            return {
+                "summary": summary_text,
+                "provider": provider,
+                "ai_disclaimer": AI_SUMMARY_DISCLAIMER,
+                "source_links": source_links,
+                "cached": False,
+            }
+
+        return JSONResponse(await run_db_async(_save_summary))
 
 
 async def story_ai_ask(request: Request):
     sid = request.path_params["story_id"]
-    body = await request.json()
-    question = str(body.get("question", "")).strip()
+    body = await _parse_optional_json_object(request, allow_empty=False)
+    raw_question = body.get("question")
+    if not isinstance(raw_question, str):
+        raise HTTPException(status_code=400, detail="Question must be a non-empty text string.")
+    question = raw_question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Please enter a question.")
-    with db_session() as conn:
+    if len(question) > MAX_STORY_QUESTION_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Question must be at most {MAX_STORY_QUESTION_CHARS} characters.",
+        )
+
+    def _load_ask_context(conn: Any) -> dict[str, Any]:
+        viewer = get_current_user(conn, request)
         if not conn.execute("SELECT 1 FROM live_stories WHERE id = ? AND is_removed = 0", (sid,)).fetchone():
             raise HTTPException(status_code=404, detail="Story not found.")
-        res = await answer_story_context(conn, sid, question)
-        return JSONResponse(res)
+        rows = conn.execute(
+            """
+            SELECT id, post_id, update_type, headline, body, verification_status, created_at
+            FROM story_updates
+            WHERE story_id = ? AND is_removed = 0
+            ORDER BY created_at DESC
+            LIMIT 40
+            """,
+            (sid,),
+        ).fetchall()
+        updates = list(reversed(rows_to_dicts(rows)))
+        return {"viewer_id": viewer["id"] if viewer else None, "updates": updates}
+
+    ctx = await run_db_async(_load_ask_context)
+    limited = _check_story_ai_rate_limit(
+        request,
+        ctx["viewer_id"],
+        anon_prefix="story_ai_ask_anon",
+        anon_limit=6,
+        user_prefix="story_ai_ask_user",
+        user_limit=15,
+    )
+    if limited is not None:
+        return limited
+
+    res = await generate_story_answer_payload(ctx["updates"], question)
+    return JSONResponse(res)
 
 
 # ---------------- PRISM PULSE (LIVE COMMUNITY DASHBOARD) ---------------- #
