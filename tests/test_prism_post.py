@@ -1918,13 +1918,14 @@ class PrismPostEndToEndTests(unittest.TestCase):
         self.assertEqual(post_res.status_code, 201)
         pid = post_res.json()["post"]["id"]
 
-        # 1. Admin kill switch: platform_settings.ai_enabled = '0' blocks ALL Groq/OpenAI outbound calls
+        # 1. Admin kill switch: platform_settings.ai_enabled = '0' blocks ALL external AI & translation HTTP calls
         self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
         self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "0"}}).status_code, 200)
         try:
             with patch.object(settings, "GROQ_API_KEY", "gsk_killswitch_secret"), \
                  patch.object(settings, "OPENAI_API_KEY", "sk_killswitch_secret"), \
-                 patch.object(settings, "TRANSLATE_API_URL", ""), \
+                 patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+                 patch.object(settings, "TRANSLATE_API_KEY", "tr_killswitch_secret"), \
                  patch("httpx.AsyncClient.post", side_effect=AssertionError("External HTTP call must NOT occur when ai_enabled=0")):
                 s_off = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
                 self.assertEqual(s_off.status_code, 200)
@@ -1934,9 +1935,15 @@ class PrismPostEndToEndTests(unittest.TestCase):
                 self.assertEqual(a_off.status_code, 200)
                 self.assertEqual(a_off.json()["provider"], "extractive_local")
 
-                tr_off = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
-                self.assertEqual(tr_off.status_code, 200)
-                self.assertEqual(tr_off.json()["provider"], "local_fallback")
+                with patch.object(settings, "TRANSLATE_PROVIDER", "auto"):
+                    tr_off_auto = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+                    self.assertEqual(tr_off_auto.status_code, 200)
+                    self.assertEqual(tr_off_auto.json()["provider"], "local_fallback")
+
+                with patch.object(settings, "TRANSLATE_PROVIDER", "translate_api"):
+                    tr_off_api = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"})
+                    self.assertEqual(tr_off_api.status_code, 200)
+                    self.assertEqual(tr_off_api.json()["provider"], "local_fallback")
 
                 sug_off = self.client.post("/api/ai/suggest-category", json={"caption": "Heavy rainfall flooding road"})
                 self.assertEqual(sug_off.status_code, 200)
@@ -1948,7 +1955,20 @@ class PrismPostEndToEndTests(unittest.TestCase):
         finally:
             self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "1"}}).status_code, 200)
 
-        # Clear translations created while ai_enabled=0 so subsequent provider tests run cleanly
+        # Verify re-enabling ai_enabled invalidates previous local_fallback cached translation without manual DB cleanup
+        async def _tr_re_enabled(self_c, url, headers=None, json=None, **kw):
+            return _JsonHttpResp(200, {"translatedText": f"[ON:{json.get('target')}] {json.get('q', '')}"})
+
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", ""), \
+             patch("httpx.AsyncClient.post", new=_tr_re_enabled):
+            tr_back_on = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(tr_back_on.status_code, 200)
+            self.assertFalse(tr_back_on.json()["cached"])
+            self.assertEqual(tr_back_on.json()["provider"], "translate_api")
+
+        # Clear translations created above so subsequent provider tests start from an empty cache
         with db_session() as conn:
             conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
 
@@ -2092,7 +2112,9 @@ class PrismPostEndToEndTests(unittest.TestCase):
             self.assertFalse(t2.json()["cached"])
             self.assertIn("Updated road reopened", t2.json()["translated_title"])
             self.assertEqual(tr_calls[0]["headers"].get("Authorization"), "Bearer tr_secret_key_777")
-            self.assertEqual(tr_calls[0]["json"].get("api_key"), "tr_secret_key_777")
+            self.assertNotIn("X-API-Key", tr_calls[0]["headers"])
+            self.assertNotIn("api_key", tr_calls[0]["json"])
+            self.assertNotIn("tr_secret_key_777", t2.text)
 
         # 3b. Translate API failure -> LLM fallback with Markdown code-fence JSON stripping
         rate_limiter.reset()
@@ -2149,7 +2171,86 @@ class PrismPostEndToEndTests(unittest.TestCase):
             400,
         )
 
-        # 3e. Rate-limit still enforced under production mode on translation & AI endpoints
+        # 3e. Translation cache reuse and invalidation for story, civic_issue, and event
+        rate_limiter.reset()
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        civic_res = self.client.post(
+            "/api/civic-issues",
+            json={
+                "title": "Streetlight out near Boisar station",
+                "description": "Three poles dark near east exit.",
+                "category": "Broken streetlights",
+                "location_id": "loc-boisar",
+            },
+        )
+        self.assertEqual(civic_res.status_code, 201)
+        cid = civic_res.json()["issue_id"]
+
+        evt_res = self.client.post(
+            "/api/events",
+            json={
+                "title": "Palghar Monsoon Cleanup Drive",
+                "description": "Volunteers meet at station gate.",
+                "category_id": "cat-events",
+                "location_id": "loc-palghar",
+                "starts_at": "2027-06-15T09:00:00Z",
+            },
+        )
+        self.assertEqual(evt_res.status_code, 201)
+        eid = evt_res.json()["event_id"]
+
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", ""), \
+             patch("httpx.AsyncClient.post", new=_translate_api_ok):
+            for stype, sid_item in (("story", sid), ("civic_issue", cid), ("event", eid)):
+                first = self.client.post("/api/translate", json={"source_type": stype, "source_id": sid_item, "target_language": "hi"})
+                self.assertEqual(first.status_code, 200)
+                self.assertFalse(first.json()["cached"])
+                self.assertEqual(first.json()["provider"], "translate_api")
+
+        with patch("httpx.AsyncClient.post", side_effect=AssertionError("Cache hit expected for unchanged sources")):
+            for stype, sid_item in (("story", sid), ("civic_issue", cid), ("event", eid)):
+                rep = self.client.post("/api/translate", json={"source_type": stype, "source_id": sid_item, "target_language": "hi"})
+                self.assertEqual(rep.status_code, 200)
+                self.assertTrue(rep.json()["cached"])
+
+        # Edit event via PUT /api/events/{eid}, and update story & civic_issue source text -> must invalidate cache
+        evt_edit = self.client.put(
+            f"/api/events/{eid}",
+            json={
+                "title": "Palghar Coastal Cleanup Drive",
+                "description": "Volunteers meet at west beach gate.",
+                "category_id": "cat-events",
+                "location_id": "loc-palghar",
+                "starts_at": "2027-06-15T09:00:00Z",
+            },
+        )
+        self.assertEqual(evt_edit.status_code, 200)
+        with db_session() as conn:
+            conn.execute("UPDATE live_stories SET summary = ? WHERE id = ?", ("Updated market status in Jawhar", sid))
+            conn.execute("UPDATE civic_issues SET description = ? WHERE id = ?", ("Five poles restored, two still dark.", cid))
+
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", ""), \
+             patch("httpx.AsyncClient.post", new=_translate_api_ok):
+            st_after = self.client.post("/api/translate", json={"source_type": "story", "source_id": sid, "target_language": "hi"})
+            self.assertEqual(st_after.status_code, 200)
+            self.assertFalse(st_after.json()["cached"])
+            self.assertIn("Updated market status", st_after.json()["translated_body"])
+
+            ci_after = self.client.post("/api/translate", json={"source_type": "civic_issue", "source_id": cid, "target_language": "hi"})
+            self.assertEqual(ci_after.status_code, 200)
+            self.assertFalse(ci_after.json()["cached"])
+            self.assertIn("Five poles restored", ci_after.json()["translated_body"])
+
+            ev_after = self.client.post("/api/translate", json={"source_type": "event", "source_id": eid, "target_language": "hi"})
+            self.assertEqual(ev_after.status_code, 200)
+            self.assertFalse(ev_after.json()["cached"])
+            self.assertIn("Palghar Coastal Cleanup", ev_after.json()["translated_title"])
+
+        # 3f. Rate-limit still enforced under production mode on translation & AI endpoints
         rate_limiter.reset()
         try:
             with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production", "PRISM_BASE_URL": "https://prism.example"}):

@@ -276,9 +276,20 @@ def compute_story_content_hash(
     return hashlib.sha256(raw).hexdigest()
 
 
-def compute_translation_content_hash(title: str, body: str, source_lang: str = "auto") -> str:
-    """Compute a SHA-256 digest of translatable source fields for cache invalidation."""
-    payload = {"title": title or "", "body": body or "", "source_language": source_lang or "auto"}
+def compute_translation_content_hash(
+    title: str,
+    body: str,
+    source_lang: str = "auto",
+    *,
+    ai_enabled: bool = True,
+) -> str:
+    """Compute a SHA-256 digest of translatable source fields and AI toggle state for cache invalidation."""
+    payload = {
+        "title": title or "",
+        "body": body or "",
+        "source_language": source_lang or "auto",
+        "ai_enabled": bool(ai_enabled),
+    }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -461,18 +472,14 @@ async def _call_translate_api(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-        headers["X-API-Key"] = api_key
 
     def _build_payload(text: str) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+        return {
             "q": text,
             "source": source_lang,
             "target": target_lang,
             "format": "text",
         }
-        if api_key:
-            payload["api_key"] = api_key
-        return payload
 
     try:
         async with httpx.AsyncClient(timeout=_TRANSLATE_TIMEOUT_SECONDS) as client:
@@ -542,7 +549,7 @@ async def generate_translation(
         provider_override if provider_override is not None else settings.get_translate_provider()
     )
 
-    if mode == "local":
+    if not ai_enabled or mode == "local":
         return _local_phrase_fallback(safe_title, safe_body, target_lang)
 
     if mode in {"auto", "translate_api"}:
@@ -584,15 +591,14 @@ async def translate_content(
     if source_lang not in SUPPORTED_SOURCE_LANGUAGES:
         source_lang = "auto"
 
-    content_hash = compute_translation_content_hash(title, body, source_lang)
+    ai_ok = is_ai_enabled(conn)
+    content_hash = compute_translation_content_hash(title, body, source_lang, ai_enabled=ai_ok)
     cached = conn.execute(
         "SELECT * FROM translations WHERE source_type = ? AND source_id = ? AND target_language = ?",
         (source_type, source_id, target_lang),
     ).fetchone()
     if cached and cached["content_hash"] == content_hash:
         return dict(cached)
-
-    ai_ok = is_ai_enabled(conn)
     t_title, t_body, provider = await generate_translation(
         title, body, target_lang, source_lang=source_lang, ai_enabled=ai_ok
     )

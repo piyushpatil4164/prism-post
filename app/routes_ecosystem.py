@@ -1935,7 +1935,8 @@ async def translate_route(request: Request):
         source_lang = req_source_lang or (row_lang if row_lang in SUPPORTED_SOURCE_LANGUAGES else "auto")
         title = row["title"]
         desc = row["body"] or ""
-        content_hash = compute_translation_content_hash(title, desc, source_lang)
+        ai_ok = is_ai_enabled(conn)
+        content_hash = compute_translation_content_hash(title, desc, source_lang, ai_enabled=ai_ok)
 
         cached = conn.execute(
             "SELECT * FROM translations WHERE source_type = ? AND source_id = ? AND target_language = ?",
@@ -1948,7 +1949,7 @@ async def translate_route(request: Request):
 
         return {
             "viewer_id": viewer["id"] if viewer else None,
-            "ai_enabled": is_ai_enabled(conn),
+            "ai_enabled": ai_ok,
             "title": title,
             "body": desc,
             "source_lang": source_lang,
