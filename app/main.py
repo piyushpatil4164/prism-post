@@ -121,6 +121,16 @@ class SecurityAndHardeningMiddleware:
                     )
                     await resp(scope, receive, send)
                     return
+            elif path.startswith("/api/stories/") and (path.endswith("/ai-summary") or path.endswith("/ai-ask")):
+                allowed, retry_after = rate_limiter.check(f"story_ai:{client_ip}", limit=12, window_seconds=60)
+                if not allowed:
+                    resp = JSONResponse(
+                        {"detail": "AI assistant rate limit exceeded. Please slow down and try again."},
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                    await resp(scope, receive, send)
+                    return
             elif path in {"/api/posts", "/api/reports"} or path.startswith("/api/ai/") or path.endswith("/messages"):
                 allowed, retry_after = rate_limiter.check(f"write:{client_ip}", limit=40, window_seconds=60)
                 if not allowed:

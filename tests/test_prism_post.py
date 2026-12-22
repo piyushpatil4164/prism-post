@@ -1408,6 +1408,216 @@ class PrismPostEndToEndTests(unittest.TestCase):
         finally:
             rate_limiter.reset()
 
+    def test_17_stage1_live_story_ai_security_caching_and_cost_protection(self):
+        rate_limiter.reset()
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+
+        # Create a dedicated story with active updates + a removed update + a removed story
+        st_res = self.client.post(
+            "/api/stories",
+            json={
+                "title": "Stage 1 AI Hardening Test Corridor",
+                "summary": "Monitoring road and drainage updates",
+                "category_id": "cat-traffic",
+                "location_id": "loc-vasai",
+            },
+        )
+        self.assertEqual(st_res.status_code, 201)
+        sid = st_res.json()["story_id"]
+
+        for i in range(22):
+            up = self.client.post(
+                f"/api/stories/{sid}/updates",
+                json={
+                    "update_type": "traffic",
+                    "headline": f"Corridor active checkpoint {i} marker",
+                    "body": f"Detailed field observation {i} " + ("x" * 350),
+                },
+            )
+            self.assertEqual(up.status_code, 201)
+
+        rem_up = self.client.post(
+            f"/api/stories/{sid}/updates",
+            json={
+                "update_type": "observation",
+                "headline": "SECRET_REMOVED_UPDATE_SENTINEL",
+                "body": "Removed private rumor text that must never enter AI context.",
+            },
+        )
+        self.assertEqual(rem_up.status_code, 201)
+        rem_up_id = rem_up.json()["update_id"]
+        with db_session() as conn:
+            conn.execute("UPDATE story_updates SET is_removed = 1 WHERE id = ?", (rem_up_id,))
+
+        rem_st = self.client.post(
+            "/api/stories",
+            json={
+                "title": "Removed Story Sentinel",
+                "summary": "Should return 404",
+                "category_id": "cat-other",
+                "location_id": "loc-mumbai",
+            },
+        )
+        rem_sid = rem_st.json()["story_id"]
+        with db_session() as conn:
+            conn.execute("UPDATE live_stories SET is_removed = 1 WHERE id = ?", (rem_sid,))
+
+        # 1. Missing, removed, and malformed input checks (anonymous)
+        self.client.post("/api/auth/logout")
+        self.assertEqual(self.client.post("/api/stories/nonexistent-id/ai-summary", json={"language": "en"}).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/stories/{rem_sid}/ai-summary", json={"language": "en"}).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/stories/{rem_sid}/ai-ask", json={"question": "Status?"}).status_code, 404)
+        self.assertEqual(self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "zz"}).status_code, 400)
+        self.assertEqual(self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "   "}).status_code, 400)
+        self.assertEqual(self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": ["malformed"]}).status_code, 400)
+        self.assertEqual(self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "a" * 501}).status_code, 400)
+        self.assertEqual(
+            self.client.post(
+                f"/api/stories/{sid}/ai-ask",
+                content=b"{not-json",
+                headers={"Content-Type": "application/json"},
+            ).status_code,
+            400,
+        )
+
+        # 2. Excessive context bounding, removed-update exclusion & no SQLite lock held during external HTTP call
+        rate_limiter.reset()
+        captured_prompts = []
+
+        async def _fake_llm_check_lock(system_prompt: str, user_prompt: str):
+            captured_prompts.append(user_prompt)
+            # Verify SQLite is NOT locked while external AI HTTP call is in-flight
+            short_conn = sqlite3.connect(str(settings.DB_PATH), timeout=0.1)
+            try:
+                short_conn.execute(
+                    "UPDATE live_stories SET followers_count = followers_count WHERE id = ?",
+                    (sid,),
+                )
+                short_conn.commit()
+            finally:
+                short_conn.close()
+            return "Mocked concise summary", "groq"
+
+        with patch("app.services_ai._call_llm", side_effect=_fake_llm_check_lock):
+            sum1 = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+            self.assertEqual(sum1.status_code, 200)
+            self.assertFalse(sum1.json()["cached"])
+            self.assertEqual(len(captured_prompts), 1)
+            self.assertLessEqual(len(captured_prompts[0]), 6000)
+            self.assertNotIn("SECRET_REMOVED_UPDATE_SENTINEL", captured_prompts[0])
+            self.assertLessEqual(len(sum1.json()["source_links"]), 15)
+
+            # Second request MUST hit cache without calling _call_llm
+            sum2 = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+            self.assertEqual(sum2.status_code, 200)
+            self.assertTrue(sum2.json()["cached"])
+            self.assertEqual(len(captured_prompts), 1)
+
+            # Corrupt cached source_links_json -> must still serve safely without 500 or stack trace
+            with db_session() as conn:
+                conn.execute(
+                    "UPDATE ai_summaries SET source_links_json = '{bad-json' WHERE target_type = 'story' AND target_id = ? AND language = 'en'",
+                    (sid,),
+                )
+            sum_corrupt = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+            self.assertEqual(sum_corrupt.status_code, 200)
+            self.assertEqual(sum_corrupt.json()["source_links"], [])
+
+            # Adding an update (even within the same UTC second) invalidates content_hash cache
+            self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+            new_up = self.client.post(
+                f"/api/stories/{sid}/updates",
+                json={"update_type": "observation", "headline": "Water receding at checkpoint 23", "body": "Traffic moving."},
+            )
+            self.assertEqual(new_up.status_code, 201)
+            sum3 = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+            self.assertEqual(sum3.status_code, 200)
+            self.assertFalse(sum3.json()["cached"])
+            self.assertEqual(len(captured_prompts), 2)
+
+            # Exact 500-char Ask AI works, bounds context, and excludes removed update
+            ask_ok = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "q" * 500})
+            self.assertEqual(ask_ok.status_code, 200)
+            self.assertEqual(len(captured_prompts), 3)
+            self.assertLessEqual(len(captured_prompts[2]), 6200)
+            self.assertNotIn("SECRET_REMOVED_UPDATE_SENTINEL", captured_prompts[2])
+
+        # 3. Concurrent summary requests deduplicate to ONE external LLM call
+        rate_limiter.reset()
+        concurrent_calls = 0
+
+        async def _slow_llm(system_prompt: str, user_prompt: str):
+            nonlocal concurrent_calls
+            concurrent_calls += 1
+            await asyncio.sleep(0.05)
+            return "Concurrent deduped Hindi summary", "groq"
+
+        async def _run_concurrent():
+            app_inst = create_app()
+            transport = httpx.ASGITransport(app=app_inst)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+                return await asyncio.gather(
+                    ac.post(f"/api/stories/{sid}/ai-summary", json={"language": "hi"}),
+                    ac.post(f"/api/stories/{sid}/ai-summary", json={"language": "hi"}),
+                    ac.post(f"/api/stories/{sid}/ai-summary", json={"language": "hi"}),
+                )
+
+        with patch("app.services_ai._call_llm", side_effect=_slow_llm):
+            conc_resps = asyncio.run(_run_concurrent())
+            self.assertTrue(all(r.status_code == 200 for r in conc_resps))
+            self.assertEqual(concurrent_calls, 1)
+            self.assertEqual(sum(1 for r in conc_resps if r.json().get("cached") is False), 1)
+            self.assertEqual(sum(1 for r in conc_resps if r.json().get("cached") is True), 2)
+
+        # 4. Provider timeout & HTTP failure never leak API keys and fall back cleanly
+        rate_limiter.reset()
+        secret_key_sentinel = "gsk_TEST_SECRET_DO_NOT_LEAK_12345"
+        with patch.object(settings, "GROQ_API_KEY", secret_key_sentinel), patch.object(settings, "OPENAI_API_KEY", ""):
+            with patch("httpx.AsyncClient.post", side_effect=httpx.ReadTimeout("timeout")):
+                to_res = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "mr"})
+                self.assertEqual(to_res.status_code, 200)
+                self.assertEqual(to_res.json()["provider"], "extractive_local")
+                self.assertNotIn(secret_key_sentinel, to_res.text)
+
+            class _ErrResp:
+                status_code = 500
+                text = f"Internal auth failure for {secret_key_sentinel}"
+
+            with patch("httpx.AsyncClient.post", return_value=_ErrResp()):
+                err_res = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Any flooding now?"})
+                self.assertEqual(err_res.status_code, 200)
+                self.assertEqual(err_res.json()["provider"], "extractive_local")
+                self.assertNotIn(secret_key_sentinel, err_res.text)
+
+        # 5. Rate-limit enforcement & spoofed X-Forwarded-For resistance in production mode (keeps write: separate)
+        rate_limiter.reset()
+        try:
+            with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production", "PRISM_BASE_URL": "https://prism.example"}):
+                self.client.post("/api/auth/logout")
+                ask_statuses = []
+                for idx in range(7):
+                    r_ask = self.client.post(
+                        f"/api/stories/{sid}/ai-ask",
+                        headers={"x-real-ip": "203.0.113.88", "x-forwarded-for": f"198.51.100.{idx + 1}"},
+                        json={"question": f"Update status check {idx}?"},
+                    )
+                    ask_statuses.append(r_ask.status_code)
+                    if r_ask.status_code == 429:
+                        self.assertIn("retry-after", r_ask.headers)
+                self.assertEqual(ask_statuses[:6], [200] * 6)
+                self.assertEqual(ask_statuses[6], 429)
+
+                # Separate from write: limiter — authenticated user can still write posts despite story_ai saturation
+                self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+                post_ok = self.client.post(
+                    "/api/posts",
+                    headers={"x-real-ip": "203.0.113.88"},
+                    data={"caption": "Post unaffected by AI rate limit", "category_id": "cat-other", "location_id": "loc-mumbai"},
+                )
+                self.assertEqual(post_ok.status_code, 201)
+        finally:
+            rate_limiter.reset()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

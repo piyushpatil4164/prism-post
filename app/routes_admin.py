@@ -637,7 +637,12 @@ async def admin_moderate_ecosystem_item(request: Request):
         elif kind == "story-update":
             v = body.get("verification_status")
             if v in {"community_submitted", "under_review", "verified", "disputed", "corrected"}:
+                now_ts = utc_now_iso()
                 conn.execute("UPDATE story_updates SET verification_status = ? WHERE id = ?", (v, item_id))
+                conn.execute(
+                    "UPDATE live_stories SET updated_at = ? WHERE id = (SELECT story_id FROM story_updates WHERE id = ?)",
+                    (now_ts, item_id),
+                )
         elif kind == "group":
             conn.execute("UPDATE community_groups SET is_removed = ? WHERE id = ?", (int(bool(body.get("is_removed", True))), item_id))
         elif kind == "civic":

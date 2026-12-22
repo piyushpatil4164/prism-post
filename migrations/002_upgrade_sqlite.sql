@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS ai_summaries (
     summary_text TEXT NOT NULL,
     source_links_json TEXT NOT NULL DEFAULT '[]',
     provider TEXT NOT NULL DEFAULT 'extractive',
+    content_hash TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     UNIQUE (target_type, target_id, language)
 );

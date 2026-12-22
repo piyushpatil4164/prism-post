@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS ai_summaries (
     summary_text TEXT NOT NULL,
     source_links_json JSONB NOT NULL DEFAULT '[]'::jsonb,
     provider TEXT NOT NULL DEFAULT 'extractive',
+    content_hash TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (target_type, target_id, language)
 );

@@ -400,25 +400,39 @@ export async function renderLiveStoriesPage(container, state, storyIdParam = nul
     container.querySelector("#st-ai-summary-btn").onclick = async () => {
       aiBox.classList.remove("hidden");
       aiBox.innerHTML = `<span class="text-xs text-muted">Generating AI summary from story updates...</span>`;
-      const sRes = await apiFetch(`/api/stories/${st.id}/ai-summary`, { method: "POST", body: { language: state.language || "en" } });
-      aiBox.innerHTML = `
-        <div class="flex-between mb-1"><strong class="text-sm">AI News Summary (${esc(sRes.provider)})</strong></div>
-        <p class="text-sm" style="white-space:pre-wrap;">${esc(sRes.summary)}</p>
-        <div class="text-xs text-muted mb-2">${esc(sRes.ai_disclaimer)}</div>
-        <div class="chip-cloud">${(sRes.source_links || []).map((l) => `<a href="${esc(l.url)}" class="chip">${esc(l.headline.slice(0, 36))}</a>`).join("")}</div>
-      `;
+      try {
+        const sRes = await apiFetch(`/api/stories/${st.id}/ai-summary`, { method: "POST", body: { language: state.language || "en" } });
+        aiBox.innerHTML = `
+          <div class="flex-between mb-1"><strong class="text-sm">AI News Summary (${esc(sRes.provider)})</strong></div>
+          <p class="text-sm" style="white-space:pre-wrap;">${esc(sRes.summary)}</p>
+          <div class="text-xs text-muted mb-2">${esc(sRes.ai_disclaimer)}</div>
+          <div class="chip-cloud">${(sRes.source_links || []).map((l) => `<a href="${esc(l.url)}" class="chip">${esc(l.headline.slice(0, 36))}</a>`).join("")}</div>
+        `;
+      } catch (err) {
+        aiBox.innerHTML = `<span class="text-xs text-muted">${esc(err.message)}</span>`;
+        showToast(err.message, "error");
+      }
     };
     container.querySelector("#st-ai-ask-btn").onclick = async () => {
-      const q = prompt("Ask a question about this developing story (answered strictly from submitted updates):");
-      if (!q) return;
+      const q = prompt("Ask a question about this developing story (max 500 characters, answered strictly from submitted updates):");
+      if (!q || !q.trim()) return;
+      if (q.trim().length > 500) {
+        showToast("Question must be at most 500 characters.", "error");
+        return;
+      }
       aiBox.classList.remove("hidden");
       aiBox.innerHTML = `<span class="text-xs text-muted">Analyzing story updates...</span>`;
-      const aRes = await apiFetch(`/api/stories/${st.id}/ai-ask`, { method: "POST", body: { question: q } });
-      aiBox.innerHTML = `
-        <strong class="text-sm">AI Context Assistant (${esc(aRes.provider)})</strong>
-        <p class="text-sm mt-1">${esc(aRes.answer)}</p>
-        <div class="text-xs text-muted">Grounded in ${aRes.citations.length} submitted story update(s).</div>
-      `;
+      try {
+        const aRes = await apiFetch(`/api/stories/${st.id}/ai-ask`, { method: "POST", body: { question: q.trim() } });
+        aiBox.innerHTML = `
+          <strong class="text-sm">AI Context Assistant (${esc(aRes.provider)})</strong>
+          <p class="text-sm mt-1">${esc(aRes.answer)}</p>
+          <div class="text-xs text-muted">Grounded in ${aRes.citations.length} submitted story update(s).</div>
+        `;
+      } catch (err) {
+        aiBox.innerHTML = `<span class="text-xs text-muted">${esc(err.message)}</span>`;
+        showToast(err.message, "error");
+      }
     };
 
     const form = container.querySelector("#st-add-update-form");
