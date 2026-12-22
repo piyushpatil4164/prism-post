@@ -3,6 +3,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import httpx
@@ -90,34 +91,125 @@ class PrismPostEndToEndTests(unittest.TestCase):
         self.assertIn("Palghar", near.json()["nearest"]["name"])
 
     def test_03_registration_email_verify_login_reset_and_google_oauth_check(self):
-        reg = self.client.post(
-            "/api/auth/register",
-            json={
-                "username": "ananya_palghar",
-                "display_name": "Ananya Joshi",
-                "email": "ananya@example.com",
-                "password": "Password123",
-                "location_id": "loc-palghar",
-            },
-        )
-        self.assertEqual(reg.status_code, 201)
-        data = reg.json()
-        self.assertEqual(data["user"]["username"], "ananya_palghar")
-        self.assertEqual(data["user"]["email_verified"], 0)
-        v_token = data["dev_verification_token"]
+        # 1. Default behavior (PRISM_ALLOW_DEV_TOKENS disabled): never expose dev tokens
+        orig_env = {k: os.environ.get(k) for k in ("PRISM_ALLOW_DEV_TOKENS", "PRISM_ENV", "RAILWAY_ENVIRONMENT", "PRISM_BASE_URL")}
+        try:
+            for k in orig_env:
+                os.environ.pop(k, None)
+            self.assertFalse(settings.allow_dev_tokens())
 
-        ver = self.client.post("/api/auth/verify-email", json={"token": v_token})
-        self.assertEqual(ver.status_code, 200)
-        self.assertEqual(self.client.get("/api/auth/me").json()["user"]["email_verified"], 1)
+            prod_reg = self.client.post(
+                "/api/auth/register",
+                json={
+                    "username": "prod_safe_user",
+                    "display_name": "Prod Safe",
+                    "email": "prodsafe@example.com",
+                    "password": "Password123",
+                    "location_id": "loc-mumbai",
+                },
+            )
+            self.assertEqual(prod_reg.status_code, 201)
+            prod_data = prod_reg.json()
+            self.assertFalse(prod_data["verification_sent"])
+            self.assertNotIn("dev_verification_token", prod_data)
+            self.assertNotIn("dev_verification_url", prod_data)
 
-        fp = self.client.post("/api/auth/forgot-password", json={"email": "ananya@example.com"})
-        self.assertEqual(fp.status_code, 200)
-        r_token = fp.json()["dev_reset_token"]
-        rp = self.client.post("/api/auth/reset-password", json={"token": r_token, "password": "NewPassword123"})
-        self.assertEqual(rp.status_code, 200)
+            # Resend-verification fails safely without exposing a token
+            resend_fail = self.client.post("/api/auth/resend-verification")
+            self.assertEqual(resend_fail.status_code, 503)
+            self.assertNotIn("dev_verification_token", resend_fail.json())
+            self.assertNotIn("dev_verification_url", resend_fail.json())
 
-        login = self.client.post("/api/auth/login", json={"identifier": "ananya@example.com", "password": "NewPassword123"})
-        self.assertEqual(login.status_code, 200)
+            # Forgot-password fails safely without exposing a reset token (even for unknown emails)
+            fp_fail = self.client.post("/api/auth/forgot-password", json={"email": "prodsafe@example.com"})
+            self.assertEqual(fp_fail.status_code, 503)
+            self.assertNotIn("dev_reset_token", fp_fail.json())
+            self.assertNotIn("dev_reset_url", fp_fail.json())
+            self.client.post("/api/auth/logout")
+
+            # 2. Production guardrails: even if PRISM_ALLOW_DEV_TOKENS=1, production signals block dev tokens
+            os.environ["PRISM_ALLOW_DEV_TOKENS"] = "1"
+            os.environ["PRISM_ENV"] = "production"
+            self.assertFalse(settings.allow_dev_tokens())
+            os.environ.pop("PRISM_ENV", None)
+            os.environ["RAILWAY_ENVIRONMENT"] = "production"
+            self.assertFalse(settings.allow_dev_tokens())
+            os.environ.pop("RAILWAY_ENVIRONMENT", None)
+            os.environ["PRISM_BASE_URL"] = "https://prism-post-web-production.up.railway.app"
+            self.assertFalse(settings.allow_dev_tokens())
+            fp_prod = self.client.post("/api/auth/forgot-password", json={"email": "prodsafe@example.com"})
+            self.assertEqual(fp_prod.status_code, 503)
+            self.assertNotIn("dev_reset_token", fp_prod.json())
+
+            # 3. Local dev opt-in: PRISM_ALLOW_DEV_TOKENS=1 on localhost enables local dev flow
+            os.environ["PRISM_BASE_URL"] = "http://127.0.0.1:8000"
+            self.assertTrue(settings.allow_dev_tokens())
+
+            reg = self.client.post(
+                "/api/auth/register",
+                json={
+                    "username": "ananya_palghar",
+                    "display_name": "Ananya Joshi",
+                    "email": "ananya@example.com",
+                    "password": "Password123",
+                    "location_id": "loc-palghar",
+                },
+            )
+            self.assertEqual(reg.status_code, 201)
+            data = reg.json()
+            self.assertEqual(data["user"]["username"], "ananya_palghar")
+            self.assertEqual(data["user"]["email_verified"], 0)
+            v_token = data["dev_verification_token"]
+
+            # Resend verification works in local dev mode and creates fresh valid token
+            resend_ok = self.client.post("/api/auth/resend-verification")
+            self.assertEqual(resend_ok.status_code, 200)
+            self.assertIn("dev_verification_token", resend_ok.json())
+
+            # Invalid verification token fails safely
+            bad_ver = self.client.post("/api/auth/verify-email", json={"token": "invalid-token"})
+            self.assertEqual(bad_ver.status_code, 400)
+
+            ver = self.client.post("/api/auth/verify-email", json={"token": v_token})
+            self.assertEqual(ver.status_code, 200)
+            self.assertEqual(self.client.get("/api/auth/me").json()["user"]["email_verified"], 1)
+
+            # Reusing an already-used verification token fails
+            reuse_ver = self.client.post("/api/auth/verify-email", json={"token": v_token})
+            self.assertEqual(reuse_ver.status_code, 400)
+
+            fp = self.client.post("/api/auth/forgot-password", json={"email": "ananya@example.com"})
+            self.assertEqual(fp.status_code, 200)
+            r_token = fp.json()["dev_reset_token"]
+            rp = self.client.post("/api/auth/reset-password", json={"token": r_token, "password": "NewPassword123"})
+            self.assertEqual(rp.status_code, 200)
+
+            # Old session was revoked by password reset
+            self.assertIsNone(self.client.get("/api/auth/me").json()["user"])
+
+            # Reusing reset token fails
+            self.assertEqual(
+                self.client.post("/api/auth/reset-password", json={"token": r_token, "password": "OtherPassword123"}).status_code,
+                400,
+            )
+
+            # Login with new password preserves session validation
+            login = self.client.post("/api/auth/login", json={"identifier": "ananya@example.com", "password": "NewPassword123"})
+            self.assertEqual(login.status_code, 200)
+            self.assertEqual(self.client.get("/api/auth/me").json()["user"]["username"], "ananya_palghar")
+
+            # 4. When SMTP succeeds, tokens are never leaked even if PRISM_ALLOW_DEV_TOKENS=1
+            with patch("app.routes_auth.send_email_or_log", return_value=True):
+                fp_smtp = self.client.post("/api/auth/forgot-password", json={"email": "ananya@example.com"})
+                self.assertEqual(fp_smtp.status_code, 200)
+                self.assertTrue(fp_smtp.json()["sent"])
+                self.assertNotIn("dev_reset_token", fp_smtp.json())
+        finally:
+            for k, val in orig_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
 
         g_res = self.client.get("/api/auth/google")
         self.assertEqual(g_res.status_code, 501)

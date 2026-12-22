@@ -131,8 +131,14 @@ async def register(request: Request):
         payload = _build_me_payload(conn, dict(user))
         payload["verification_sent"] = sent
         if not sent:
-            payload["dev_verification_token"] = raw_verify_token
-            payload["dev_verification_url"] = verify_url
+            if settings.allow_dev_tokens():
+                payload["dev_verification_token"] = raw_verify_token
+                payload["dev_verification_url"] = verify_url
+            else:
+                payload["message"] = (
+                    "Account created. Email verification delivery is currently unavailable "
+                    "until an email provider is configured."
+                )
 
     resp = JSONResponse(payload, status_code=201)
     attach_session_cookie(resp, signed_cookie)
@@ -174,6 +180,12 @@ async def resend_verification(request: Request):
         if user["email_verified"]:
             return JSONResponse({"message": "Your email is already verified."})
 
+        if not settings.SMTP_HOST and not settings.allow_dev_tokens():
+            raise HTTPException(
+                status_code=503,
+                detail="Email verification delivery is unavailable because an email provider is not configured on this server.",
+            )
+
         raw_token = secrets.token_urlsafe(32)
         conn.execute(
             """
@@ -188,8 +200,13 @@ async def resend_verification(request: Request):
             "Verify your Prism Post email",
             f"Verify your email:\n{verify_url}\n",
         )
+        if not sent and not settings.allow_dev_tokens():
+            raise HTTPException(
+                status_code=503,
+                detail="Verification email could not be delivered right now. Please try again later.",
+            )
         res = {"sent": sent, "message": "Verification email dispatched."}
-        if not sent:
+        if not sent and settings.allow_dev_tokens():
             res["dev_verification_token"] = raw_token
             res["dev_verification_url"] = verify_url
         return JSONResponse(res)
@@ -245,6 +262,12 @@ async def logout(request: Request):
 async def forgot_password(request: Request):
     body = await request.json()
     email = validate_email(str(body.get("email", "")))
+    if not settings.SMTP_HOST and not settings.allow_dev_tokens():
+        raise HTTPException(
+            status_code=503,
+            detail="Password reset is unavailable because an email provider is not configured on this server.",
+        )
+
     with db_session() as conn:
         user = conn.execute("SELECT id, email FROM users WHERE email = ?", (email,)).fetchone()
         if not user:
@@ -264,8 +287,13 @@ async def forgot_password(request: Request):
             "Prism Post Password Reset",
             f"Reset your password using this link (valid for 1 hour):\n{reset_url}\n",
         )
+        if not sent and not settings.allow_dev_tokens():
+            raise HTTPException(
+                status_code=503,
+                detail="Password reset email could not be delivered right now. Please try again later.",
+            )
         res: dict = {"message": "If an account exists for that email, a reset link has been sent.", "sent": sent}
-        if not sent:
+        if not sent and settings.allow_dev_tokens():
             res["dev_reset_token"] = raw_token
             res["dev_reset_url"] = reset_url
         return JSONResponse(res)

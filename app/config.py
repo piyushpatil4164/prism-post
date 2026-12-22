@@ -30,10 +30,35 @@ class Settings:
     UPLOADS_DIR: Path = Path(os.getenv("PRISM_UPLOADS_DIR", str(BASE_DIR / "uploads")))
     STATIC_DIR: Path = BASE_DIR / "static"
 
+    ENV: str = os.getenv("PRISM_ENV", os.getenv("ENVIRONMENT", "development")).strip().lower()
+    ALLOW_DEV_TOKENS: bool = os.getenv("PRISM_ALLOW_DEV_TOKENS", "0").strip().lower() in {"1", "true", "yes"}
+
     SECRET_KEY: str = _load_or_create_secret()
     SESSION_COOKIE_NAME: str = "prism_session"
     SESSION_MAX_AGE_SECONDS: int = 60 * 60 * 24 * 14  # 14 days
     BASE_URL: str = os.getenv("PRISM_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+
+    def is_production_runtime(self) -> bool:
+        """Return True whenever runtime configuration indicates production or non-local hosting."""
+        env_val = os.getenv("PRISM_ENV", os.getenv("ENVIRONMENT", self.ENV)).strip().lower()
+        if env_val in {"production", "prod", "staging"}:
+            return True
+        if os.getenv("RAILWAY_ENVIRONMENT", "").strip() or os.getenv("RAILWAY_PROJECT_ID", "").strip():
+            return True
+        base_url = os.getenv("PRISM_BASE_URL", self.BASE_URL).strip().lower()
+        local_prefixes = ("http://127.0.0.1", "http://localhost", "http://testserver")
+        if not base_url.startswith(local_prefixes):
+            return True
+        return False
+
+    def allow_dev_tokens(self) -> bool:
+        """Explicit opt-in for returning verification/reset tokens in local dev when SMTP is unset."""
+        if self.is_production_runtime():
+            return False
+        raw = os.getenv("PRISM_ALLOW_DEV_TOKENS")
+        if raw is not None:
+            return raw.strip().lower() in {"1", "true", "yes"}
+        return bool(self.ALLOW_DEV_TOKENS)
 
     # Optional Google OAuth 2.0
     GOOGLE_CLIENT_ID: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
