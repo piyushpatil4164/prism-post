@@ -309,6 +309,12 @@ async function handleQueryTokens() {
   const params = new URLSearchParams(window.location.search);
   const vTok = params.get("verify_token");
   const rTok = params.get("reset_token");
+  const authErr = params.get("auth_error");
+  if (authErr) {
+    const msg = authErr === "google_cancelled" ? "Google sign-in was cancelled." : "Google sign-in could not be completed.";
+    showToast(msg, "error");
+    window.history.replaceState({}, "", "/");
+  }
   if (vTok) {
     try {
       await apiFetch("/api/auth/verify-email", { method: "POST", body: { token: vTok } });

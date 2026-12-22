@@ -1,3 +1,4 @@
+import logging
 import secrets
 from urllib.parse import urlencode
 
@@ -10,8 +11,12 @@ from starlette.routing import Route
 from app.config import settings
 from app.database import hash_password, new_id, run_db_async, verify_password
 from app.security import (
+    OAUTH_STATE_COOKIE_NAME,
+    attach_oauth_state_cookie,
     attach_session_cookie,
+    clear_oauth_state_cookie,
     clear_session_cookie,
+    create_oauth_state,
     create_session,
     ensure_csrf_cookie,
     get_current_user,
@@ -24,8 +29,11 @@ from app.security import (
     validate_email,
     validate_password,
     validate_username,
+    verify_oauth_state,
 )
 from app.utils import send_email_or_log
+
+logger = logging.getLogger("prism_post.auth")
 
 
 def _build_me_payload(conn, user: dict) -> dict:
@@ -369,6 +377,12 @@ async def me(request: Request):
     return resp
 
 
+def _oauth_error_response(status_code: int, detail: str, request: Request) -> JSONResponse:
+    resp = JSONResponse({"detail": detail}, status_code=status_code)
+    clear_oauth_state_cookie(resp, request)
+    return resp
+
+
 async def google_oauth_start(request: Request):
     if not settings.GOOGLE_CLIENT_ID or not settings.GOOGLE_CLIENT_SECRET:
         return JSONResponse(
@@ -378,7 +392,7 @@ async def google_oauth_start(request: Request):
             },
             status_code=501,
         )
-    state = secrets.token_urlsafe(24)
+    state = create_oauth_state()
     params = {
         "client_id": settings.GOOGLE_CLIENT_ID,
         "redirect_uri": settings.GOOGLE_REDIRECT_URI,
@@ -389,69 +403,118 @@ async def google_oauth_start(request: Request):
         "prompt": "select_account",
     }
     url = f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
-    resp = RedirectResponse(url)
-    resp.set_cookie("prism_oauth_state", state, max_age=600, httponly=True, samesite="lax")
+    resp = RedirectResponse(url, status_code=302)
+    attach_oauth_state_cookie(resp, state, request)
     return resp
 
 
 async def google_oauth_callback(request: Request):
     if not settings.GOOGLE_CLIENT_ID or not settings.GOOGLE_CLIENT_SECRET:
-        raise HTTPException(status_code=501, detail="Google OAuth is not configured.")
+        return _oauth_error_response(501, "Google OAuth is not configured.", request)
 
-    code = request.query_params.get("code", "")
-    state = request.query_params.get("state", "")
-    cookie_state = request.cookies.get("prism_oauth_state", "")
-    if not code or not state or state != cookie_state:
-        raise HTTPException(status_code=400, detail="Invalid OAuth state or authorization code.")
+    oauth_err = request.query_params.get("error", "").strip().lower()
+    if oauth_err:
+        reason = "google_cancelled" if oauth_err == "access_denied" else "google_failed"
+        resp = RedirectResponse(f"/?auth_error={reason}", status_code=302)
+        clear_oauth_state_cookie(resp, request)
+        return resp
 
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        token_resp = await client.post(
-            "https://oauth2.googleapis.com/token",
-            data={
-                "code": code,
-                "client_id": settings.GOOGLE_CLIENT_ID,
-                "client_secret": settings.GOOGLE_CLIENT_SECRET,
-                "redirect_uri": settings.GOOGLE_REDIRECT_URI,
-                "grant_type": "authorization_code",
-            },
-        )
-        if token_resp.status_code != 200:
-            raise HTTPException(status_code=400, detail="Failed to exchange Google OAuth token.")
-        access_token = token_resp.json().get("access_token")
+    code = request.query_params.get("code", "").strip()
+    state = request.query_params.get("state", "").strip()
+    cookie_state = request.cookies.get(OAUTH_STATE_COOKIE_NAME, "").strip()
+    if not verify_oauth_state(state, cookie_state) or not code or len(code) > 2048:
+        return _oauth_error_response(400, "Invalid or expired OAuth state or authorization code.", request)
 
-        userinfo_resp = await client.get(
-            "https://openidconnect.googleapis.com/v1/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if userinfo_resp.status_code != 200:
-            raise HTTPException(status_code=400, detail="Failed to retrieve Google user profile.")
-        ginfo = userinfo_resp.json()
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token_resp = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": settings.GOOGLE_CLIENT_ID,
+                    "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                    "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+                    "grant_type": "authorization_code",
+                },
+            )
+            if token_resp.status_code != 200:
+                logger.warning("Google OAuth token exchange failed with HTTP %s", token_resp.status_code)
+                return _oauth_error_response(400, "Failed to exchange Google OAuth token.", request)
+            token_data = token_resp.json()
+            access_token = token_data.get("access_token") if isinstance(token_data, dict) else None
+            if not isinstance(access_token, str) or not access_token:
+                return _oauth_error_response(400, "Failed to exchange Google OAuth token.", request)
 
-    google_id = str(ginfo.get("sub", ""))
-    email = validate_email(str(ginfo.get("email", "")))
-    display_name = str(ginfo.get("name", "")).strip() or email.split("@")[0]
-    avatar_url = str(ginfo.get("picture", ""))
+            userinfo_resp = await client.get(
+                "https://openidconnect.googleapis.com/v1/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if userinfo_resp.status_code != 200:
+                logger.warning("Google OAuth userinfo failed with HTTP %s", userinfo_resp.status_code)
+                return _oauth_error_response(400, "Failed to retrieve Google user profile.", request)
+            ginfo = userinfo_resp.json()
+            if not isinstance(ginfo, dict):
+                return _oauth_error_response(400, "Invalid Google user profile response.", request)
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Google OAuth network/parse error (%s)", type(exc).__name__)
+        return _oauth_error_response(502, "Could not complete Google authentication right now.", request)
 
-    with db_session() as conn:
-        user_row = conn.execute(
-            "SELECT * FROM users WHERE google_id = ? OR email = ?",
-            (google_id, email),
-        ).fetchone()
+    raw_sub = ginfo.get("sub")
+    if not isinstance(raw_sub, str) or not raw_sub.strip() or len(raw_sub.strip()) > 255:
+        return _oauth_error_response(400, "Google account identifier (sub) is missing or invalid.", request)
+    google_id = raw_sub.strip()
+
+    if ginfo.get("email_verified") is not True:
+        return _oauth_error_response(403, "Google account email must be verified before signing in.", request)
+
+    raw_email = ginfo.get("email")
+    if not isinstance(raw_email, str) or not raw_email.strip():
+        return _oauth_error_response(400, "Verified Google email address is required.", request)
+    try:
+        email = validate_email(raw_email)
+    except HTTPException as exc:
+        return _oauth_error_response(exc.status_code, str(exc.detail), request)
+
+    raw_name = ginfo.get("name")
+    display_name = (raw_name.strip() if isinstance(raw_name, str) else "") or email.split("@")[0]
+    raw_pic = ginfo.get("picture")
+    avatar_url = raw_pic.strip()[:500] if isinstance(raw_pic, str) and raw_pic.strip().startswith("https://") else ""
+
+    def _link_or_create(conn) -> str:
+        by_gid = conn.execute("SELECT * FROM users WHERE google_id = ?", (google_id,)).fetchone()
+        by_email = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+
+        if by_gid and by_email and by_gid["id"] != by_email["id"]:
+            raise HTTPException(
+                status_code=409,
+                detail="This Google account conflicts with another existing email account.",
+            )
+
+        user_row = by_gid or by_email
+        now_iso = utc_now_iso()
         if user_row:
             if user_row["is_banned"] or user_row["is_suspended"]:
                 raise HTTPException(status_code=403, detail="Account access restricted.")
+            existing_gid = (user_row["google_id"] or "").strip()
+            if existing_gid and existing_gid != google_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This email is already linked to a different Google account.",
+                )
             user_id = user_row["id"]
             conn.execute(
-                "UPDATE users SET google_id = ?, email_verified = 1 WHERE id = ?",
-                (google_id, user_id),
+                "UPDATE users SET google_id = ?, email_verified = 1, updated_at = ? WHERE id = ?",
+                (google_id, now_iso, user_id),
             )
         else:
             user_id = new_id()
-            base_uname = "".join(c for c in email.split("@")[0].lower() if c.isalnum() or c == "_")[:20] or "citizen"
+            base_uname = "".join(c for c in email.split("@")[0].lower() if c.isalnum() or c == "_")[:20]
+            if len(base_uname) < 3:
+                base_uname = f"{base_uname}_citizen"[:20] if base_uname else "citizen"
             username = base_uname
             suffix = 1
             while conn.execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
-                username = f"{base_uname}_{suffix}"
+                username = f"{base_uname[:20]}_{suffix}"
                 suffix += 1
             conn.execute(
                 "INSERT INTO users (id, username, email, google_id, email_verified) VALUES (?, ?, ?, ?, 1)",
@@ -470,11 +533,19 @@ async def google_oauth_callback(request: Request):
                 (user_id,),
             )
 
-        signed_cookie = create_session(conn, user_id)
+        return create_session(conn, user_id)
 
-    resp = RedirectResponse("/")
+    try:
+        signed_cookie = await run_db_async(_link_or_create)
+    except HTTPException as exc:
+        return _oauth_error_response(exc.status_code, str(exc.detail), request)
+    except Exception as exc:
+        logger.error("Google OAuth database failure (%s)", type(exc).__name__)
+        return _oauth_error_response(500, "Could not complete sign-in due to a server error.", request)
+
+    resp = RedirectResponse("/", status_code=302)
     attach_session_cookie(resp, signed_cookie)
-    resp.delete_cookie("prism_oauth_state")
+    clear_oauth_state_cookie(resp, request)
     return resp
 
 

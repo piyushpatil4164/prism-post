@@ -1618,6 +1618,262 @@ class PrismPostEndToEndTests(unittest.TestCase):
         finally:
             rate_limiter.reset()
 
+    def test_18_stage1_google_oauth_security_hardening(self):
+        from urllib.parse import parse_qs, urlparse
+        from itsdangerous import SignatureExpired
+
+        class _MockResp:
+            def __init__(self, status_code: int, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                if isinstance(self._payload, Exception):
+                    raise self._payload
+                return self._payload
+
+        def _begin_oauth(https_header: bool = False):
+            hdrs = {"x-forwarded-proto": "https"} if https_header else {}
+            r = self.client.get("/api/auth/google", headers=hdrs, follow_redirects=False)
+            self.assertEqual(r.status_code, 302)
+            loc = r.headers["location"]
+            qs = parse_qs(urlparse(loc).query)
+            return qs["state"][0], r
+
+        self.client.post("/api/auth/logout")
+        with patch.object(settings, "GOOGLE_CLIENT_ID", "mock-google-client-id"), \
+             patch.object(settings, "GOOGLE_CLIENT_SECRET", "mock-google-secret-xyz"):
+
+            # 1. OAuth state cookie attributes over HTTPS & local HTTP
+            state_https, resp_https = _begin_oauth(https_header=True)
+            set_cookie_hdr = "; ".join(resp_https.headers.get_list("set-cookie")).lower()
+            self.assertIn("prism_oauth_state=", set_cookie_hdr)
+            self.assertIn("httponly", set_cookie_hdr)
+            self.assertIn("samesite=lax", set_cookie_hdr)
+            self.assertIn("secure", set_cookie_hdr)
+
+            # 2. access_denied & provider error cancellations redirect gracefully and clear state cookie
+            cancel_resp = self.client.get(
+                f"/api/auth/google/callback?error=access_denied&error_description=secret_detail&state={state_https}",
+                follow_redirects=False,
+            )
+            self.assertEqual(cancel_resp.status_code, 302)
+            self.assertEqual(cancel_resp.headers["location"], "/?auth_error=google_cancelled")
+            self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            state_err, _ = _begin_oauth()
+            other_err = self.client.get(
+                f"/api/auth/google/callback?error=server_error&state={state_err}",
+                follow_redirects=False,
+            )
+            self.assertEqual(other_err.status_code, 302)
+            self.assertEqual(other_err.headers["location"], "/?auth_error=google_failed")
+
+            # 3. Missing, mismatched, malformed, and expired state rejected & cookie cleared
+            _begin_oauth()
+            bad_mismatch = self.client.get("/api/auth/google/callback?code=abc&state=wrong-state", follow_redirects=False)
+            self.assertEqual(bad_mismatch.status_code, 400)
+            self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            self.client.client.cookies.set("prism_oauth_state", "malformed_raw_state", domain="testserver.local")
+            bad_malformed = self.client.get(
+                "/api/auth/google/callback?code=abc&state=malformed_raw_state",
+                follow_redirects=False,
+            )
+            self.assertEqual(bad_malformed.status_code, 400)
+            malformed_sc = "; ".join(bad_malformed.headers.get_list("set-cookie")).lower()
+            self.assertIn("prism_oauth_state=", malformed_sc)
+            self.assertIn("max-age=0", malformed_sc)
+            self.client.client.cookies.delete("prism_oauth_state", domain="testserver.local")
+
+            missing_cookie = self.client.get(
+                f"/api/auth/google/callback?code=abc&state={state_https}",
+                follow_redirects=False,
+            )
+            self.assertEqual(missing_cookie.status_code, 400)
+
+            st_exp, _ = _begin_oauth()
+            with patch("app.security._oauth_state_serializer.loads", side_effect=SignatureExpired("expired")):
+                exp_resp = self.client.get(
+                    f"/api/auth/google/callback?code=abc&state={st_exp}",
+                    follow_redirects=False,
+                )
+                self.assertEqual(exp_resp.status_code, 400)
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            # 4. Token endpoint & userinfo failures never leak secrets and clear state cookie
+            st_tok_fail, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(500, {"error": "mock-google-secret-xyz"})):
+                tf_resp = self.client.get(f"/api/auth/google/callback?code=c1&state={st_tok_fail}", follow_redirects=False)
+                self.assertEqual(tf_resp.status_code, 400)
+                self.assertNotIn("mock-google-secret-xyz", tf_resp.text)
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            st_net_fail, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", side_effect=httpx.ReadTimeout("timeout")):
+                nf_resp = self.client.get(f"/api/auth/google/callback?code=c1&state={st_net_fail}", follow_redirects=False)
+                self.assertEqual(nf_resp.status_code, 502)
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            st_ui_fail, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-1"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(401, {"error": "invalid_token"})):
+                ui_resp = self.client.get(f"/api/auth/google/callback?code=c1&state={st_ui_fail}", follow_redirects=False)
+                self.assertEqual(ui_resp.status_code, 400)
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            # 5. Missing/empty sub and email_verified=false rejected cleanly
+            for bad_sub in (None, "", "   "):
+                st_sub, _ = _begin_oauth()
+                with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-1"})), \
+                     patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                         "sub": bad_sub, "email": "newgoogle@example.com", "email_verified": True, "name": "Bad Sub"
+                     })):
+                    r_sub = self.client.get(f"/api/auth/google/callback?code=c1&state={st_sub}", follow_redirects=False)
+                    self.assertEqual(r_sub.status_code, 400)
+                    self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            st_unver, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-1"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-unver", "email": "oauth_unver@example.com", "email_verified": False, "name": "Unverified"
+                 })):
+                r_unver = self.client.get(f"/api/auth/google/callback?code=c1&state={st_unver}", follow_redirects=False)
+                self.assertEqual(r_unver.status_code, 403)
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+
+            # 6. New Google account creation succeeds, sets session+CSRF cookies, clears OAuth state
+            st_new, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-new"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-new-001",
+                     "email": "meera.google@example.com",
+                     "email_verified": True,
+                     "name": "Meera Google",
+                     "picture": "https://lh3.googleusercontent.com/a/photo.jpg",
+                 })):
+                r_new = self.client.get(f"/api/auth/google/callback?code=c-new&state={st_new}", follow_redirects=False)
+                self.assertEqual(r_new.status_code, 302)
+                self.assertEqual(r_new.headers["location"], "/")
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+                self.assertTrue(self.client.client.cookies.get(settings.SESSION_COOKIE_NAME))
+                self.assertTrue(self.client.client.cookies.get("prism_csrf"))
+                me_new = self.client.get("/api/auth/me")
+                self.assertEqual(me_new.status_code, 200)
+                self.assertEqual(me_new.json()["user"]["email"], "meera.google@example.com")
+                self.assertTrue(me_new.json()["user"]["email_verified"])
+            self.client.post("/api/auth/logout")
+
+            # 7. Existing Google user login works
+            st_login, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-login"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-new-001",
+                     "email": "meera.google@example.com",
+                     "email_verified": True,
+                     "name": "Meera Google",
+                 })):
+                r_login = self.client.get(f"/api/auth/google/callback?code=c-login&state={st_login}", follow_redirects=False)
+                self.assertEqual(r_login.status_code, 302)
+                self.assertEqual(self.client.get("/api/auth/me").json()["user"]["email"], "meera.google@example.com")
+            self.client.post("/api/auth/logout")
+
+            # 8. Link existing unlinked email account when email_verified=true, then reject conflicting google_id
+            reg_link = self.client.post(
+                "/api/auth/register",
+                json={
+                    "username": "oauth_link_user",
+                    "email": "oauth_link@example.com",
+                    "password": "Password123",
+                    "display_name": "OAuth Link User",
+                },
+            )
+            self.assertEqual(reg_link.status_code, 201)
+            self.client.post("/api/auth/logout")
+
+            st_link, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-link"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-linked-001",
+                     "email": "oauth_link@example.com",
+                     "email_verified": True,
+                     "name": "OAuth Link User",
+                 })):
+                r_link = self.client.get(f"/api/auth/google/callback?code=c-link&state={st_link}", follow_redirects=False)
+                self.assertEqual(r_link.status_code, 302)
+                self.assertEqual(self.client.get("/api/auth/me").json()["user"]["username"], "oauth_link_user")
+            self.client.post("/api/auth/logout")
+
+            # Conflict: same email with DIFFERENT sub must NOT overwrite google_id
+            st_conf, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-conf"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-attacker-999",
+                     "email": "oauth_link@example.com",
+                     "email_verified": True,
+                     "name": "Attacker",
+                 })):
+                r_conf = self.client.get(f"/api/auth/google/callback?code=c-conf&state={st_conf}", follow_redirects=False)
+                self.assertEqual(r_conf.status_code, 409)
+                self.assertIsNone(self.client.get("/api/auth/me").json()["user"])
+                with db_session() as conn:
+                    gid = conn.execute("SELECT google_id FROM users WHERE email = 'oauth_link@example.com'").fetchone()["google_id"]
+                    self.assertEqual(gid, "g-sub-linked-001")
+
+            # Conflict: existing google_id belongs to user A while email belongs to user B
+            st_cross, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-cross"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-linked-001",
+                     "email": "meera.google@example.com",
+                     "email_verified": True,
+                     "name": "Cross Account",
+                 })):
+                r_cross = self.client.get(f"/api/auth/google/callback?code=c-cross&state={st_cross}", follow_redirects=False)
+                self.assertEqual(r_cross.status_code, 409)
+
+            # 9. Suspended & banned users are rejected cleanly
+            with db_session() as conn:
+                conn.execute("UPDATE users SET is_suspended = 1 WHERE email = 'meera.google@example.com'")
+            try:
+                st_susp, _ = _begin_oauth()
+                with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-s"})), \
+                     patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                         "sub": "g-sub-new-001", "email": "meera.google@example.com", "email_verified": True
+                     })):
+                    self.assertEqual(
+                        self.client.get(f"/api/auth/google/callback?code=c-s&state={st_susp}", follow_redirects=False).status_code,
+                        403,
+                    )
+                with db_session() as conn:
+                    conn.execute("UPDATE users SET is_suspended = 0, is_banned = 1 WHERE email = 'meera.google@example.com'")
+                st_ban, _ = _begin_oauth()
+                with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-b"})), \
+                     patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                         "sub": "g-sub-new-001", "email": "meera.google@example.com", "email_verified": True
+                     })):
+                    self.assertEqual(
+                        self.client.get(f"/api/auth/google/callback?code=c-b&state={st_ban}", follow_redirects=False).status_code,
+                        403,
+                    )
+            finally:
+                with db_session() as conn:
+                    conn.execute("UPDATE users SET is_suspended = 0, is_banned = 0 WHERE email = 'meera.google@example.com'")
+
+            # 10. Database failure handling leaves no partial state and clears OAuth cookie
+            st_dbf, _ = _begin_oauth()
+            with patch("httpx.AsyncClient.post", return_value=_MockResp(200, {"access_token": "tok-db"})), \
+                 patch("httpx.AsyncClient.get", return_value=_MockResp(200, {
+                     "sub": "g-sub-dbfail-1", "email": "dbfail@example.com", "email_verified": True
+                 })), \
+                 patch("app.routes_auth.run_db_async", side_effect=sqlite3.OperationalError("simulated db failure")):
+                r_dbf = self.client.get(f"/api/auth/google/callback?code=c-db&state={st_dbf}", follow_redirects=False)
+                self.assertEqual(r_dbf.status_code, 500)
+                self.assertNotIn("simulated db failure", r_dbf.text)
+                self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
+                with db_session() as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM users WHERE email = 'dbfail@example.com'").fetchone())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

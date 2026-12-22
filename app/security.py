@@ -18,6 +18,10 @@ from app.config import settings
 from app.database import new_id
 
 _serializer = URLSafeTimedSerializer(settings.SECRET_KEY, salt="prism-post-session-v1")
+_oauth_state_serializer = URLSafeTimedSerializer(settings.SECRET_KEY, salt="prism-post-oauth-state-v1")
+
+OAUTH_STATE_COOKIE_NAME = "prism_oauth_state"
+OAUTH_STATE_MAX_AGE_SECONDS = 600
 
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,28}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -190,6 +194,54 @@ def ensure_csrf_cookie(request: Request, response: Response) -> None:
 def clear_session_cookie(response: Response) -> None:
     response.delete_cookie(key=settings.SESSION_COOKIE_NAME, path="/")
     response.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
+
+
+def is_https_request(request: Request) -> bool:
+    return (
+        settings.BASE_URL.startswith("https://")
+        or request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https"
+        or request.url.scheme == "https"
+    )
+
+
+def create_oauth_state() -> str:
+    return _oauth_state_serializer.dumps({"n": secrets.token_urlsafe(24)})
+
+
+def verify_oauth_state(query_state: str, cookie_state: str) -> bool:
+    if not query_state or not cookie_state:
+        return False
+    if len(query_state) > 512 or len(cookie_state) > 512:
+        return False
+    if not secrets.compare_digest(query_state, cookie_state):
+        return False
+    try:
+        payload = _oauth_state_serializer.loads(query_state, max_age=OAUTH_STATE_MAX_AGE_SECONDS)
+        return isinstance(payload, dict) and bool(payload.get("n"))
+    except (BadSignature, SignatureExpired):
+        return False
+
+
+def attach_oauth_state_cookie(response: Response, state: str, request: Request) -> None:
+    response.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        max_age=OAUTH_STATE_MAX_AGE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+    )
+
+
+def clear_oauth_state_cookie(response: Response, request: Request) -> None:
+    response.delete_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        path="/",
+        secure=is_https_request(request),
+        httponly=True,
+        samesite="lax",
+    )
 
 
 def revoke_session_from_request(conn: Any, request: Request) -> None:
