@@ -1484,7 +1484,7 @@ class PrismPostEndToEndTests(unittest.TestCase):
         rate_limiter.reset()
         captured_prompts = []
 
-        async def _fake_llm_check_lock(system_prompt: str, user_prompt: str):
+        async def _fake_llm_check_lock(system_prompt: str, user_prompt: str, **_kwargs):
             captured_prompts.append(user_prompt)
             # Verify SQLite is NOT locked while external AI HTTP call is in-flight
             short_conn = sqlite3.connect(str(settings.DB_PATH), timeout=0.1)
@@ -1546,7 +1546,7 @@ class PrismPostEndToEndTests(unittest.TestCase):
         rate_limiter.reset()
         concurrent_calls = 0
 
-        async def _slow_llm(system_prompt: str, user_prompt: str):
+        async def _slow_llm(system_prompt: str, user_prompt: str, **_kwargs):
             nonlocal concurrent_calls
             concurrent_calls += 1
             await asyncio.sleep(0.05)
@@ -1873,6 +1873,299 @@ class PrismPostEndToEndTests(unittest.TestCase):
                 self.assertFalse(self.client.client.cookies.get("prism_oauth_state"))
                 with db_session() as conn:
                     self.assertIsNone(conn.execute("SELECT 1 FROM users WHERE email = 'dbfail@example.com'").fetchone())
+
+    def test_19_stage1_ai_and_translation_provider_hardening(self):
+        rate_limiter.reset()
+
+        class _JsonHttpResp:
+            def __init__(self, status_code: int, payload: Any):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                if isinstance(self._payload, Exception):
+                    raise self._payload
+                return self._payload
+
+        # Prepare dedicated story and post for Task 4 verification
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        st_res = self.client.post(
+            "/api/stories",
+            json={
+                "title": "Task 4 AI & Translation Test Story",
+                "summary": "Initial local market update in Jawhar",
+                "category_id": "cat-business",
+                "location_id": "loc-jawhar",
+            },
+        )
+        self.assertEqual(st_res.status_code, 201)
+        sid = st_res.json()["story_id"]
+        self.client.post(
+            f"/api/stories/{sid}/updates",
+            json={"update_type": "observation", "headline": "Repair crew deployed", "body": "Valves under inspection."},
+        )
+
+        post_res = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Initial road closure near Boisar",
+                "description": "Expect 20 minute delay on MIDC road",
+                "category_id": "cat-traffic",
+                "location_id": "loc-boisar",
+                "language": "en",
+            },
+        )
+        self.assertEqual(post_res.status_code, 201)
+        pid = post_res.json()["post"]["id"]
+
+        # 1. Admin kill switch: platform_settings.ai_enabled = '0' blocks ALL Groq/OpenAI outbound calls
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "0"}}).status_code, 200)
+        try:
+            with patch.object(settings, "GROQ_API_KEY", "gsk_killswitch_secret"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_killswitch_secret"), \
+                 patch.object(settings, "TRANSLATE_API_URL", ""), \
+                 patch("httpx.AsyncClient.post", side_effect=AssertionError("External HTTP call must NOT occur when ai_enabled=0")):
+                s_off = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+                self.assertEqual(s_off.status_code, 200)
+                self.assertEqual(s_off.json()["provider"], "extractive_local")
+
+                a_off = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Are valves inspected?"})
+                self.assertEqual(a_off.status_code, 200)
+                self.assertEqual(a_off.json()["provider"], "extractive_local")
+
+                tr_off = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+                self.assertEqual(tr_off.status_code, 200)
+                self.assertEqual(tr_off.json()["provider"], "local_fallback")
+
+                sug_off = self.client.post("/api/ai/suggest-category", json={"caption": "Heavy rainfall flooding road"})
+                self.assertEqual(sug_off.status_code, 200)
+                self.assertFalse(sug_off.json()["ai_enabled"])
+
+                dup_off = self.client.post("/api/ai/check-duplicate", json={"caption": "Initial road closure near Boisar", "location_id": "loc-boisar", "category_id": "cat-traffic"})
+                self.assertEqual(dup_off.status_code, 200)
+                self.assertFalse(dup_off.json()["ai_enabled"])
+        finally:
+            self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "1"}}).status_code, 200)
+
+        # Clear translations created while ai_enabled=0 so subsequent provider tests run cleanly
+        with db_session() as conn:
+            conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+
+        rate_limiter.reset()
+        calls_log: list[dict[str, Any]] = []
+
+        # 2. Groq success, OpenAI success (with custom PRISM_OPENAI_MODEL), Groq->OpenAI fallback, local fallback, explicit provider selection
+        with patch.object(settings, "GROQ_API_KEY", "gsk_test_key_999"), \
+             patch.object(settings, "OPENAI_API_KEY", "sk_test_key_999"), \
+             patch.object(settings, "TRANSLATE_API_URL", ""):
+
+            # 2a. Auto mode -> Groq succeeds first
+            async def _groq_ok(self_c, url, headers=None, json=None, **kw):
+                calls_log.append({"url": url, "headers": headers or {}, "json": json or {}})
+                return _JsonHttpResp(200, {"choices": [{"message": {"content": "Groq summary ok"}}]})
+
+            calls_log.clear()
+            with patch.object(settings, "AI_PROVIDER", "auto"), patch("httpx.AsyncClient.post", new=_groq_ok):
+                r_g = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+                self.assertEqual(r_g.status_code, 200)
+                self.assertEqual(r_g.json()["provider"], "groq")
+                self.assertEqual(len(calls_log), 1)
+                self.assertIn("groq.com", calls_log[0]["url"])
+
+            # 2b. Explicit OpenAI provider + configurable PRISM_OPENAI_MODEL (never calls Groq)
+            async def _openai_ok(self_c, url, headers=None, json=None, **kw):
+                calls_log.append({"url": url, "headers": headers or {}, "json": json or {}})
+                return _JsonHttpResp(200, {"choices": [{"message": {"content": "OpenAI custom model answer"}}]})
+
+            calls_log.clear()
+            with patch.object(settings, "AI_PROVIDER", "openai"), \
+                 patch.object(settings, "OPENAI_MODEL", "gpt-4.1-mini"), \
+                 patch("httpx.AsyncClient.post", new=_openai_ok):
+                r_oa = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Which crew was deployed?"})
+                self.assertEqual(r_oa.status_code, 200)
+                self.assertEqual(r_oa.json()["provider"], "openai")
+                self.assertEqual(len(calls_log), 1)
+                self.assertIn("openai.com", calls_log[0]["url"])
+                self.assertEqual(calls_log[0]["json"]["model"], "gpt-4.1-mini")
+
+            # 2c. Auto fallback: Groq 429 quota -> OpenAI succeeds
+            async def _groq_429_then_openai_ok(self_c, url, headers=None, json=None, **kw):
+                calls_log.append({"url": url, "json": json or {}})
+                if "groq.com" in url:
+                    return _JsonHttpResp(429, {"error": "rate_limit_exceeded gsk_test_key_999"})
+                return _JsonHttpResp(200, {"choices": [{"message": {"content": "Fallback OpenAI response"}}]})
+
+            calls_log.clear()
+            with patch.object(settings, "AI_PROVIDER", "auto"), patch("httpx.AsyncClient.post", new=_groq_429_then_openai_ok):
+                r_fb = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "What is happening?"})
+                self.assertEqual(r_fb.status_code, 200)
+                self.assertEqual(r_fb.json()["provider"], "openai")
+                self.assertEqual(len(calls_log), 2)
+                self.assertIn("groq.com", calls_log[0]["url"])
+                self.assertIn("openai.com", calls_log[1]["url"])
+
+            # 2d. Explicit provider 'groq' MUST NOT fall back to OpenAI when Groq fails (401/403/5xx/malformed/timeout)
+            for status_or_exc in (401, 403, 503, ValueError("bad json"), httpx.ReadTimeout("slow")):
+                calls_log.clear()
+
+                async def _groq_fail_only(self_c, url, headers=None, json=None, **kw):
+                    calls_log.append({"url": url})
+                    if isinstance(status_or_exc, Exception):
+                        raise status_or_exc
+                    if isinstance(status_or_exc, int):
+                        return _JsonHttpResp(status_or_exc, {"error": "gsk_test_key_999 denied"})
+                    return _JsonHttpResp(200, {})
+
+                with patch.object(settings, "AI_PROVIDER", "groq"), patch("httpx.AsyncClient.post", new=_groq_fail_only):
+                    r_exp = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Explicit groq fail test?"})
+                    self.assertEqual(r_exp.status_code, 200)
+                    self.assertEqual(r_exp.json()["provider"], "extractive_local")
+                    self.assertNotIn("gsk_test_key_999", r_exp.text)
+                    self.assertEqual(len(calls_log), 1)
+                    self.assertIn("groq.com", calls_log[0]["url"])
+
+            # 2e. Malformed 200 JSON payload from OpenAI -> falls back cleanly to extractive_local
+            async def _malformed_200(self_c, url, headers=None, json=None, **kw):
+                return _JsonHttpResp(200, {"choices": [{"message": {"content": None}}]})
+
+            with patch.object(settings, "AI_PROVIDER", "openai"), patch("httpx.AsyncClient.post", new=_malformed_200):
+                r_mal = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Malformed payload check?"})
+                self.assertEqual(r_mal.status_code, 200)
+                self.assertEqual(r_mal.json()["provider"], "extractive_local")
+
+            # 2f. Explicit 'local' provider makes zero outbound requests
+            with patch.object(settings, "AI_PROVIDER", "local"), \
+                 patch("httpx.AsyncClient.post", side_effect=AssertionError("Local mode must never call HTTP")):
+                r_loc = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "hi"})
+                self.assertEqual(r_loc.status_code, 200)
+                self.assertEqual(r_loc.json()["provider"], "extractive_local")
+
+        # 3. Translation providers, priority, Markdown fence stripping, cache reuse, and invalidation
+        rate_limiter.reset()
+        tr_calls: list[dict[str, Any]] = []
+
+        # 3a. TRANSLATE_API_URL preferred BEFORE LLM in 'auto' mode; works WITH and WITHOUT TRANSLATE_API_KEY
+        async def _translate_api_ok(self_c, url, headers=None, json=None, **kw):
+            tr_calls.append({"url": url, "headers": headers or {}, "json": json or {}})
+            txt = json.get("q", "")
+            return _JsonHttpResp(200, {"translatedText": f"[API:{json.get('target')}] {txt}"})
+
+        # Without API key
+        tr_calls.clear()
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", ""), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_should_not_be_used_first"), \
+             patch("httpx.AsyncClient.post", new=_translate_api_ok):
+            t1 = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(t1.status_code, 200)
+            self.assertEqual(t1.json()["provider"], "translate_api")
+            self.assertIn("[API:hi]", t1.json()["translated_title"])
+            self.assertFalse(t1.json()["cached"])
+            self.assertEqual(len(tr_calls), 2)
+            self.assertNotIn("Authorization", tr_calls[0]["headers"])
+            self.assertNotIn("api_key", tr_calls[0]["json"])
+
+        # Cache reuse on repeat request -> 0 outbound calls and cached=True
+        with patch("httpx.AsyncClient.post", side_effect=AssertionError("Cache hit must not call provider")):
+            t1_cached = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(t1_cached.status_code, 200)
+            self.assertTrue(t1_cached.json()["cached"])
+            self.assertEqual(t1_cached.json()["provider"], "translate_api")
+
+        # Source post edit invalidates cached translation -> calls provider again (with TRANSLATE_API_KEY)
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        edit_res = self.client.put(
+            f"/api/posts/{pid}",
+            json={"caption": "Updated road reopened near Boisar", "description": "Traffic moving smoothly now."},
+        )
+        self.assertEqual(edit_res.status_code, 200)
+
+        tr_calls.clear()
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", "tr_secret_key_777"), \
+             patch("httpx.AsyncClient.post", new=_translate_api_ok):
+            t2 = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(t2.status_code, 200)
+            self.assertFalse(t2.json()["cached"])
+            self.assertIn("Updated road reopened", t2.json()["translated_title"])
+            self.assertEqual(tr_calls[0]["headers"].get("Authorization"), "Bearer tr_secret_key_777")
+            self.assertEqual(tr_calls[0]["json"].get("api_key"), "tr_secret_key_777")
+
+        # 3b. Translate API failure -> LLM fallback with Markdown code-fence JSON stripping
+        rate_limiter.reset()
+
+        async def _tr_fail_then_fenced_llm(self_c, url, headers=None, json=None, **kw):
+            if "translate.example.test" in url:
+                return _JsonHttpResp(503, {"error": "tr_secret_key_777 unavailable"})
+            return _JsonHttpResp(
+                200,
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '```json\n{"title": "बोईसर रस्ता पुन्हा सुरू", "body": "वाहतूक सुरळीत आहे."}\n```'
+                            }
+                        }
+                    ]
+                },
+            )
+
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", "tr_secret_key_777"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_tr_fallback"), \
+             patch("httpx.AsyncClient.post", new=_tr_fail_then_fenced_llm):
+            t3 = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"})
+            self.assertEqual(t3.status_code, 200)
+            self.assertEqual(t3.json()["provider"], "groq")
+            self.assertEqual(t3.json()["translated_title"], "बोईसर रस्ता पुन्हा सुरू")
+            self.assertEqual(t3.json()["translated_body"], "वाहतूक सुरळीत आहे.")
+
+        # 3c. Malformed LLM translation JSON -> falls back safely to local_fallback without exposing junk
+        with db_session() as conn:
+            conn.execute("DELETE FROM translations WHERE source_id = ? AND target_language = 'mr'", (pid,))
+
+        async def _llm_malformed_tr(self_c, url, headers=None, json=None, **kw):
+            return _JsonHttpResp(200, {"choices": [{"message": {"content": "Not valid JSON {oops}"}}]})
+
+        with patch.object(settings, "TRANSLATE_PROVIDER", "groq"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_tr_malformed"), \
+             patch("httpx.AsyncClient.post", new=_llm_malformed_tr):
+            t_mal = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"})
+            self.assertEqual(t_mal.status_code, 200)
+            self.assertEqual(t_mal.json()["provider"], "local_fallback")
+            self.assertIn("[Marathi Preview]", t_mal.json()["translated_title"])
+
+        # 3d. Invalid source_language / target_language validation
+        self.assertEqual(
+            self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "fr"}).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "source_language": "de", "target_language": "hi"}).status_code,
+            400,
+        )
+
+        # 3e. Rate-limit still enforced under production mode on translation & AI endpoints
+        rate_limiter.reset()
+        try:
+            with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production", "PRISM_BASE_URL": "https://prism.example"}):
+                self.client.post("/api/auth/logout")
+                sum_statuses = [
+                    self.client.post(
+                        f"/api/stories/{sid}/ai-ask",
+                        headers={"x-real-ip": "203.0.113.140", "x-forwarded-for": f"198.51.100.{i}"},
+                        json={"question": f"Rate limit probe {i}"},
+                    ).status_code
+                    for i in range(1, 8)
+                ]
+                self.assertEqual(sum_statuses[:6], [200] * 6)
+                self.assertEqual(sum_statuses[6], 429)
+        finally:
+            rate_limiter.reset()
 
 
 if __name__ == "__main__":

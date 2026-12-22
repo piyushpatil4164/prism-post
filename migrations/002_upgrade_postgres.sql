@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS translations (
     translated_title TEXT NOT NULL DEFAULT '',
     translated_body TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL DEFAULT 'local',
+    content_hash TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (source_type, source_id, target_language)
 );

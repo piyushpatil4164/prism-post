@@ -13,11 +13,15 @@ from app.security import get_client_ip, get_current_user, is_rate_limit_enabled,
 from app.services_ai import (
     AI_SUMMARY_DISCLAIMER,
     MAX_STORY_QUESTION_CHARS,
+    SUPPORTED_SOURCE_LANGUAGES,
+    SUPPORTED_TARGET_LANGUAGES,
     compute_story_content_hash,
+    compute_translation_content_hash,
     detect_duplicate_reports,
     generate_story_answer_payload,
     generate_story_summary_payload,
     generate_translation,
+    is_ai_enabled,
     parse_cached_source_links,
     suggest_category,
 )
@@ -393,7 +397,8 @@ def _load_story_summary_state(conn: Any, request: Request, story_id: str, lang: 
         ).fetchall()
     )
     story_dict = dict(story)
-    content_hash = compute_story_content_hash(story_dict, updates)
+    ai_ok = is_ai_enabled(conn)
+    content_hash = compute_story_content_hash(story_dict, updates, ai_enabled=ai_ok)
     cached_row = conn.execute(
         "SELECT * FROM ai_summaries WHERE target_type = 'story' AND target_id = ? AND language = ?",
         (story_id, lang),
@@ -411,6 +416,7 @@ def _load_story_summary_state(conn: Any, request: Request, story_id: str, lang: 
 
     return {
         "viewer_id": viewer["id"] if viewer else None,
+        "ai_enabled": ai_ok,
         "story": story_dict,
         "updates": updates,
         "content_hash": content_hash,
@@ -451,7 +457,7 @@ async def story_ai_summary(request: Request):
             return limited
 
         summary_text, provider, source_links = await generate_story_summary_payload(
-            state["story"], state["updates"], lang
+            state["story"], state["updates"], lang, ai_enabled=state["ai_enabled"]
         )
         content_hash = state["content_hash"]
 
@@ -511,7 +517,11 @@ async def story_ai_ask(request: Request):
             (sid,),
         ).fetchall()
         updates = list(reversed(rows_to_dicts(rows)))
-        return {"viewer_id": viewer["id"] if viewer else None, "updates": updates}
+        return {
+            "viewer_id": viewer["id"] if viewer else None,
+            "ai_enabled": is_ai_enabled(conn),
+            "updates": updates,
+        }
 
     ctx = await run_db_async(_load_ask_context)
     limited = _check_story_ai_rate_limit(
@@ -525,7 +535,7 @@ async def story_ai_ask(request: Request):
     if limited is not None:
         return limited
 
-    res = await generate_story_answer_payload(ctx["updates"], question)
+    res = await generate_story_answer_payload(ctx["updates"], question, ai_enabled=ctx["ai_enabled"])
     return JSONResponse(res)
 
 
@@ -1564,6 +1574,7 @@ async def event_detail_or_update(request: Request):
                 eid,
             ),
         )
+        conn.execute("DELETE FROM translations WHERE source_type = 'event' AND source_id = ?", (eid,))
         return {"event_id": eid, "moderation_status": next_status}
 
     return JSONResponse(await run_db_async(_update_evt))
@@ -1812,29 +1823,41 @@ async def unified_search(request: Request):
 
 async def ai_suggest_category_route(request: Request):
     await run_db_async(lambda conn: require_user(conn, request))
-    body = await request.json()
+    body = await _parse_optional_json_object(request, allow_empty=False)
     caption = str(body.get("caption", "")).strip()[:500]
     description = str(body.get("description", "")).strip()[:4000]
-    cats = await run_db_async(lambda conn: rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall()))
-    return JSONResponse(suggest_category(caption, description, cats))
+
+    def _load(conn):
+        cats = rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall())
+        return cats, is_ai_enabled(conn)
+
+    cats, ai_ok = await run_db_async(_load)
+    res = suggest_category(caption, description, cats)
+    res["ai_enabled"] = ai_ok
+    return JSONResponse(res)
 
 
 async def ai_check_duplicate_route(request: Request):
     await run_db_async(lambda conn: require_user(conn, request))
-    body = await request.json()
+    body = await _parse_optional_json_object(request, allow_empty=False)
     caption = str(body.get("caption", "")).strip()[:500]
     description = str(body.get("description", "")).strip()[:4000]
     location_id = str(body.get("location_id", "")).strip()[:80]
     category_id = str(body.get("category_id", "")).strip()[:80]
-    res = await run_db_async(lambda conn: detect_duplicate_reports(conn, caption, description, location_id, category_id))
-    return JSONResponse(res)
+
+    def _load(conn):
+        res = detect_duplicate_reports(conn, caption, description, location_id, category_id)
+        res["ai_enabled"] = is_ai_enabled(conn)
+        return res
+
+    return JSONResponse(await run_db_async(_load))
 
 
 def _fetch_translatable_source(conn: Any, source_type: str, source_id: str, viewer: dict[str, Any] | None) -> Any:
     if source_type == "post":
         row = conn.execute(
             """
-            SELECT p.caption AS title, p.description AS body, p.visibility, p.author_id,
+            SELECT p.caption AS title, p.description AS body, p.language, p.visibility, p.author_id,
                    u.is_banned, u.is_suspended
             FROM posts p
             JOIN users u ON u.id = p.author_id
@@ -1857,16 +1880,16 @@ def _fetch_translatable_source(conn: Any, source_type: str, source_id: str, view
         return row
     if source_type == "story":
         return conn.execute(
-            "SELECT title, summary AS body FROM live_stories WHERE id = ? AND is_removed = 0",
+            "SELECT title, summary AS body, 'auto' AS language FROM live_stories WHERE id = ? AND is_removed = 0",
             (source_id,),
         ).fetchone()
     if source_type == "civic_issue":
         return conn.execute(
-            "SELECT title, description AS body FROM civic_issues WHERE id = ? AND is_removed = 0",
+            "SELECT title, description AS body, 'auto' AS language FROM civic_issues WHERE id = ? AND is_removed = 0",
             (source_id,),
         ).fetchone()
     row = conn.execute(
-        "SELECT title, description AS body, moderation_status, organizer_id FROM events WHERE id = ? AND moderation_status <> 'removed'",
+        "SELECT title, description AS body, 'auto' AS language, moderation_status, organizer_id FROM events WHERE id = ? AND moderation_status <> 'removed'",
         (source_id,),
     ).fetchone()
     if not row:
@@ -1879,29 +1902,58 @@ def _fetch_translatable_source(conn: Any, source_type: str, source_id: str, view
 
 
 async def translate_route(request: Request):
-    body = await request.json()
-    source_type = str(body.get("source_type", "post")).strip()
-    source_id = str(body.get("source_id", "")).strip()
-    target_lang = str(body.get("target_language", "en")).strip().lower()
+    body = await _parse_optional_json_object(request, allow_empty=False)
+    raw_type = body.get("source_type", "post")
+    raw_id = body.get("source_id", "")
+    raw_target = body.get("target_language", "en")
+    raw_source = body.get("source_language")
+
+    if not isinstance(raw_type, str) or not isinstance(raw_id, str) or not isinstance(raw_target, str):
+        raise HTTPException(status_code=400, detail="Valid source_type, source_id, and target_language strings are required.")
+
+    source_type = raw_type.strip()
+    source_id = raw_id.strip()
+    target_lang = raw_target.strip().lower()
     if source_type not in {"post", "story", "civic_issue", "event"} or not source_id:
         raise HTTPException(status_code=400, detail="Valid source_type and source_id required.")
-    if target_lang not in {"en", "hi", "mr"}:
+    if target_lang not in SUPPORTED_TARGET_LANGUAGES:
         raise HTTPException(status_code=400, detail="Unsupported target language. Supported: en, hi, mr.")
+    if raw_source is not None:
+        if not isinstance(raw_source, str) or raw_source.strip().lower() not in SUPPORTED_SOURCE_LANGUAGES:
+            raise HTTPException(status_code=400, detail="Unsupported source language. Supported: auto, en, hi, mr.")
+        req_source_lang = raw_source.strip().lower()
+    else:
+        req_source_lang = ""
 
     def _lookup(conn):
         viewer = get_current_user(conn, request)
         row = _fetch_translatable_source(conn, source_type, source_id, viewer)
         if not row:
             raise HTTPException(status_code=404, detail="Source item not found.")
+
+        row_lang = str(row["language"] or "auto").strip().lower()
+        source_lang = req_source_lang or (row_lang if row_lang in SUPPORTED_SOURCE_LANGUAGES else "auto")
+        title = row["title"]
+        desc = row["body"] or ""
+        content_hash = compute_translation_content_hash(title, desc, source_lang)
+
         cached = conn.execute(
             "SELECT * FROM translations WHERE source_type = ? AND source_id = ? AND target_language = ?",
             (source_type, source_id, target_lang),
         ).fetchone()
+        cached_payload = None
+        if cached and cached["content_hash"] == content_hash:
+            cached_payload = dict(cached)
+            cached_payload["cached"] = True
+
         return {
             "viewer_id": viewer["id"] if viewer else None,
-            "title": row["title"],
-            "body": row["body"] or "",
-            "cached": dict(cached) if cached else None,
+            "ai_enabled": is_ai_enabled(conn),
+            "title": title,
+            "body": desc,
+            "source_lang": source_lang,
+            "content_hash": content_hash,
+            "cached": cached_payload,
         }
 
     lookup = await run_db_async(_lookup)
@@ -1926,20 +1978,30 @@ async def translate_route(request: Request):
                 headers={"Retry-After": str(retry_after)},
             )
 
-    t_title, t_body, provider = await generate_translation(lookup["title"], lookup["body"], target_lang)
+    t_title, t_body, provider = await generate_translation(
+        lookup["title"],
+        lookup["body"],
+        target_lang,
+        source_lang=lookup["source_lang"],
+        ai_enabled=lookup["ai_enabled"],
+    )
+    content_hash = lookup["content_hash"]
 
     def _store(conn):
         tid = new_id()
         conn.execute(
             """
-            INSERT INTO translations (id, source_type, source_id, target_language, translated_title, translated_body, provider)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO translations (
+                id, source_type, source_id, target_language, translated_title, translated_body, provider, content_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(source_type, source_id, target_language) DO UPDATE SET
                 translated_title = excluded.translated_title,
                 translated_body = excluded.translated_body,
-                provider = excluded.provider
+                provider = excluded.provider,
+                content_hash = excluded.content_hash,
+                created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
             """,
-            (tid, source_type, source_id, target_lang, t_title, t_body, provider),
+            (tid, source_type, source_id, target_lang, t_title, t_body, provider, content_hash),
         )
         return {
             "source_type": source_type,
@@ -1948,6 +2010,7 @@ async def translate_route(request: Request):
             "translated_title": t_title,
             "translated_body": t_body,
             "provider": provider,
+            "cached": False,
         }
 
     return JSONResponse(await run_db_async(_store))

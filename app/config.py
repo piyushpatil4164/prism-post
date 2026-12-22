@@ -75,10 +75,59 @@ class Settings:
     SMTP_FROM: str = os.getenv("SMTP_FROM", "noreply@prismpost.local").strip()
 
     # Optional AI & Translation integrations
+    AI_PROVIDER: str = os.getenv("PRISM_AI_PROVIDER", "auto").strip().lower() or "auto"
     GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "").strip()
     OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "").strip()
-    AI_MODEL: str = os.getenv("PRISM_AI_MODEL", "llama-3.1-8b-instant").strip()
+    AI_MODEL: str = os.getenv("PRISM_AI_MODEL", "llama-3.1-8b-instant").strip() or "llama-3.1-8b-instant"
+    OPENAI_MODEL: str = os.getenv("PRISM_OPENAI_MODEL", "gpt-4o-mini").strip() or "gpt-4o-mini"
+    TRANSLATE_PROVIDER: str = os.getenv("TRANSLATE_PROVIDER", "auto").strip().lower() or "auto"
     TRANSLATE_API_URL: str = os.getenv("TRANSLATE_API_URL", "").strip()
+    TRANSLATE_API_KEY: str = os.getenv("TRANSLATE_API_KEY", "").strip()
+
+    _DEFAULTS: dict[str, str] = {
+        "AI_PROVIDER": "auto",
+        "GROQ_API_KEY": "",
+        "OPENAI_API_KEY": "",
+        "AI_MODEL": "llama-3.1-8b-instant",
+        "OPENAI_MODEL": "gpt-4o-mini",
+        "TRANSLATE_PROVIDER": "auto",
+        "TRANSLATE_API_URL": "",
+        "TRANSLATE_API_KEY": "",
+    }
+
+    def _effective(self, attr: str, env_name: str) -> str:
+        default = self._DEFAULTS[attr]
+        cur = str(getattr(self, attr, default)).strip()
+        if cur != default:
+            return cur
+        env_val = os.getenv(env_name)
+        if env_val is not None:
+            return env_val.strip() or default
+        return default
+
+    def get_ai_provider(self) -> str:
+        return self._effective("AI_PROVIDER", "PRISM_AI_PROVIDER").lower()
+
+    def get_groq_api_key(self) -> str:
+        return self._effective("GROQ_API_KEY", "GROQ_API_KEY")
+
+    def get_openai_api_key(self) -> str:
+        return self._effective("OPENAI_API_KEY", "OPENAI_API_KEY")
+
+    def get_ai_model(self) -> str:
+        return self._effective("AI_MODEL", "PRISM_AI_MODEL")
+
+    def get_openai_model(self) -> str:
+        return self._effective("OPENAI_MODEL", "PRISM_OPENAI_MODEL")
+
+    def get_translate_provider(self) -> str:
+        return self._effective("TRANSLATE_PROVIDER", "TRANSLATE_PROVIDER").lower()
+
+    def get_translate_api_url(self) -> str:
+        return self._effective("TRANSLATE_API_URL", "TRANSLATE_API_URL")
+
+    def get_translate_api_key(self) -> str:
+        return self._effective("TRANSLATE_API_KEY", "TRANSLATE_API_KEY")
 
     # Upload validation limits
     MAX_IMAGE_BYTES: int = 10 * 1024 * 1024  # 10 MB per image

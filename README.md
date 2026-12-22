@@ -50,7 +50,7 @@ python -m unittest discover -s tests -v
 
 - **Google OAuth 2.0:** Create an OAuth Web Client in Google Cloud Console, set authorized redirect URI to `<PRISM_BASE_URL>/api/auth/google/callback`, and populate `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env`.
 - **SMTP Email Delivery:** Populate `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, and `SMTP_FROM` in `.env`. When `SMTP_HOST` is blank, email verification and password reset flows expose local preview tokens so all journeys remain testable without external mail servers.
-- **AI Summaries, Context Q&A & Multilingual Translation (EN / HI / MR):** Set `GROQ_API_KEY` (or `OPENAI_API_KEY`) and optionally `TRANSLATE_API_URL` (e.g., LibreTranslate endpoint) in `.env`. When unset, Prism Post automatically uses deterministic local extractive summaries, duplicate-keyword detection, and phrase-preview translation without inventing facts or auto-verifying reports.
+- **AI Summaries, Context Q&A & Multilingual Translation (EN / HI / MR):** Configure `PRISM_AI_PROVIDER` (`auto` | `groq` | `openai` | `local`), `PRISM_AI_MODEL` (`llama-3.1-8b-instant`), `PRISM_OPENAI_MODEL` (`gpt-4o-mini`), `GROQ_API_KEY`, and `OPENAI_API_KEY`, plus translation settings `TRANSLATE_PROVIDER` (`auto` | `translate_api` | `groq` | `openai` | `llm` | `local`), `TRANSLATE_API_URL`, and optional `TRANSLATE_API_KEY`. In production, set `PRISM_ENV=production`. When credentials are unset or Admin `ai_enabled` is turned off, Prism Post runs deterministic local extractive summaries, duplicate-keyword detection, and phrase-preview translation without external requests.
 
 ---
 
