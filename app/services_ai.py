@@ -14,6 +14,7 @@ logger = logging.getLogger("prism_post.ai")
 _LLM_TIMEOUT_SECONDS = 12.0
 _TRANSLATE_TIMEOUT_SECONDS = 10.0
 _LLM_MAX_TOKENS = 400
+_GPT_OSS_MAX_COMPLETION_TOKENS = 1200
 _MAX_SYSTEM_PROMPT_CHARS = 1500
 _MAX_PROMPT_CHARS = 7000
 MAX_STORY_CONTEXT_UPDATES = 15
@@ -105,6 +106,37 @@ def _log_provider_http_error(kind: str, provider_name: str, status_code: int) ->
         logger.warning("%s provider %s returned HTTP %d; falling back", kind, provider_name, status_code)
 
 
+def _is_gpt_oss_model(model_name: str) -> bool:
+    """Return True when the configured model identifier targets an OpenAI GPT-OSS reasoning model."""
+    normalized = (model_name or "").strip().lower()
+    if normalized.startswith("openai/"):
+        normalized = normalized[len("openai/"):]
+    return normalized == "gpt-oss" or normalized.startswith("gpt-oss-")
+
+
+def _build_llm_payload(
+    provider_name: str,
+    model_name: str,
+    bounded_system: str,
+    bounded_user_prompt: str,
+) -> dict[str, Any]:
+    """Build Chat Completions payload; apply GPT-OSS reasoning controls only for Groq GPT-OSS models."""
+    is_groq_gpt_oss = provider_name == "groq" and _is_gpt_oss_model(model_name)
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": bounded_system},
+            {"role": "user", "content": bounded_user_prompt},
+        ],
+        "temperature": 0.2,
+        "max_completion_tokens": _GPT_OSS_MAX_COMPLETION_TOKENS if is_groq_gpt_oss else _LLM_MAX_TOKENS,
+    }
+    if is_groq_gpt_oss:
+        payload["reasoning_effort"] = "low"
+        payload["include_reasoning"] = False
+    return payload
+
+
 async def _call_llm(
     system_prompt: str,
     user_prompt: str,
@@ -141,15 +173,7 @@ async def _call_llm(
                 r = await client.post(
                     url,
                     headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "model": model_name,
-                        "messages": [
-                            {"role": "system", "content": bounded_system},
-                            {"role": "user", "content": bounded_user_prompt},
-                        ],
-                        "temperature": 0.2,
-                        "max_tokens": _LLM_MAX_TOKENS,
-                    },
+                    json=_build_llm_payload(provider_name, model_name, bounded_system, bounded_user_prompt),
                 )
             if r.status_code == 200:
                 data = r.json()

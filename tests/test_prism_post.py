@@ -2356,7 +2356,11 @@ class PrismPostEndToEndTests(unittest.TestCase):
             self.assertEqual(len(observed_calls), 1)
             self.assertEqual(observed_calls[0]["url"], "https://api.groq.com/openai/v1/chat/completions")
             self.assertEqual(observed_calls[0]["json"]["model"], "llama-3.3-70b-versatile")
-            self.assertEqual(observed_calls[0]["json"]["max_tokens"], 400)
+            self.assertEqual(observed_calls[0]["json"]["max_completion_tokens"], 400)
+            self.assertNotIn("max_tokens", observed_calls[0]["json"])
+            self.assertNotIn("reasoning_effort", observed_calls[0]["json"])
+            self.assertNotIn("include_reasoning", observed_calls[0]["json"])
+            self.assertNotIn("reasoning_format", observed_calls[0]["json"])
             self.assertLessEqual(len(observed_calls[0]["json"]["messages"][0]["content"]), 1500)
             self.assertLessEqual(len(observed_calls[0]["json"]["messages"][1]["content"]), 7000)
             self.assertEqual(observed_timeouts[-1], 12.0)
@@ -2617,6 +2621,205 @@ class PrismPostEndToEndTests(unittest.TestCase):
                         self.assertIn("retry-after", rt_auth.headers)
         finally:
             rate_limiter.reset()
+
+    def test_21_stage1_gpt_oss_120b_hardening_and_isolation(self):
+        rate_limiter.reset()
+
+        class _JsonResp:
+            def __init__(self, status_code: int, payload: Any):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        st_res = self.client.post(
+            "/api/stories",
+            json={
+                "title": "GPT-OSS 120B Hardening Story",
+                "summary": "Highway resurfacing in Palghar",
+                "category_id": "cat-traffic",
+                "location_id": "loc-palghar",
+            },
+        )
+        self.assertEqual(st_res.status_code, 201)
+        sid = st_res.json()["story_id"]
+        self.client.post(
+            f"/api/stories/{sid}/updates",
+            json={"update_type": "traffic", "headline": "Northbound lane reopened", "body": "Traffic moving smoothly."},
+        )
+        post_res = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Highway lane reopened in Palghar",
+                "description": "Expect normal commute times this afternoon.",
+                "category_id": "cat-traffic",
+                "location_id": "loc-palghar",
+                "language": "en",
+            },
+        )
+        self.assertEqual(post_res.status_code, 201)
+        pid = post_res.json()["post"]["id"]
+
+        captured: list[dict[str, Any]] = []
+
+        async def _capture_gpt_oss_and_others(self_c, url, headers=None, json=None, **kw):
+            captured.append({"url": url, "headers": headers or {}, "json": dict(json or {})})
+            if "groq.com" in url and str((json or {}).get("model", "")).startswith("openai/gpt-oss"):
+                msgs = (json or {}).get("messages") or []
+                sys_msg = msgs[0]["content"] if msgs else ""
+                if "Translate" in sys_msg:
+                    return _JsonResp(
+                        200,
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": '```json\n{"title": "पालघर महामार्ग सुरू", "body": "वाहतूक सामान्य आहे."}\n```'
+                                    }
+                                }
+                            ]
+                        },
+                    )
+                return _JsonResp(200, {"choices": [{"message": {"content": "Clean GPT-OSS 120B response"}}]})
+            return _JsonResp(200, {"choices": [{"message": {"content": "Standard model response"}}]})
+
+        # 1, 4, 5, 6, 7: Groq GPT-OSS 120B payload, reasoning options, 1200 token cap, Summary, Ask Story & Translation JSON
+        with patch.object(settings, "AI_PROVIDER", "groq"), \
+             patch.object(settings, "AI_MODEL", "openai/gpt-oss-120b"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_gpt_oss_test"), \
+             patch.object(settings, "TRANSLATE_PROVIDER", "groq"), \
+             patch("httpx.AsyncClient.post", new=_capture_gpt_oss_and_others):
+            # Story summary parsing + cache reuse
+            r_sum = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+            self.assertEqual(r_sum.status_code, 200)
+            self.assertEqual(r_sum.json()["provider"], "groq")
+            self.assertEqual(r_sum.json()["summary"], "Clean GPT-OSS 120B response")
+            self.assertFalse(r_sum.json()["cached"])
+            self.assertTrue(r_sum.json()["source_links"])
+
+            # Ask Story parsing
+            r_ask = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Did traffic reopen?"})
+            self.assertEqual(r_ask.status_code, 200)
+            self.assertEqual(r_ask.json()["provider"], "groq")
+            self.assertEqual(r_ask.json()["answer"], "Clean GPT-OSS 120B response")
+            self.assertTrue(r_ask.json()["citations"])
+
+            # Translation JSON parsing
+            r_tr = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"})
+            self.assertEqual(r_tr.status_code, 200)
+            self.assertEqual(r_tr.json()["provider"], "groq")
+            self.assertEqual(r_tr.json()["translated_title"], "पालघर महामार्ग सुरू")
+            self.assertEqual(r_tr.json()["translated_body"], "वाहतूक सामान्य आहे.")
+
+        self.assertEqual(len(captured), 3)
+        for req_call in captured:
+            body = req_call["json"]
+            self.assertEqual(body["model"], "openai/gpt-oss-120b")
+            self.assertEqual(body["max_completion_tokens"], 1200)
+            self.assertEqual(body["reasoning_effort"], "low")
+            self.assertIs(body["include_reasoning"], False)
+            self.assertNotIn("reasoning_format", body)
+            self.assertNotIn("max_tokens", body)
+
+        # 2 & 4: Standard Groq model isolation (400 completion tokens, zero GPT-OSS params)
+        captured.clear()
+        with patch.object(settings, "AI_PROVIDER", "groq"), \
+             patch.object(settings, "AI_MODEL", "llama-3.3-70b-versatile"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_std_test"), \
+             patch("httpx.AsyncClient.post", new=_capture_gpt_oss_and_others):
+            r_std = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Standard model test?"})
+            self.assertEqual(r_std.status_code, 200)
+            self.assertEqual(r_std.json()["provider"], "groq")
+        self.assertEqual(len(captured), 1)
+        std_body = captured[0]["json"]
+        self.assertEqual(std_body["model"], "llama-3.3-70b-versatile")
+        self.assertEqual(std_body["max_completion_tokens"], 400)
+        for forbidden in ("reasoning_effort", "include_reasoning", "reasoning_format", "max_tokens"):
+            self.assertNotIn(forbidden, std_body)
+
+        # 3 & 4: OpenAI isolation (400 completion tokens, zero GPT-OSS params even if model string resembled gpt-oss)
+        captured.clear()
+        with patch.object(settings, "AI_PROVIDER", "openai"), \
+             patch.object(settings, "OPENAI_MODEL", "gpt-4o-mini"), \
+             patch.object(settings, "OPENAI_API_KEY", "sk_iso_test"), \
+             patch("httpx.AsyncClient.post", new=_capture_gpt_oss_and_others):
+            r_oa = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "OpenAI isolation check?"})
+            self.assertEqual(r_oa.status_code, 200)
+            self.assertEqual(r_oa.json()["provider"], "openai")
+        self.assertEqual(len(captured), 1)
+        oa_body = captured[0]["json"]
+        self.assertEqual(oa_body["model"], "gpt-4o-mini")
+        self.assertEqual(oa_body["max_completion_tokens"], 400)
+        for forbidden in ("reasoning_effort", "include_reasoning", "reasoning_format", "max_tokens"):
+            self.assertNotIn(forbidden, oa_body)
+
+        # 8: Empty content and HTTP 400 fallback behaviour under GPT-OSS 120B (explicit groq -> local; auto -> OpenAI)
+        for fail_resp in (
+            _JsonResp(200, {"choices": [{"message": {"content": "   "}}]}),
+            _JsonResp(400, {"error": {"message": "unsupported parameter"}}),
+        ):
+            rate_limiter.reset()
+            captured.clear()
+
+            async def _gpt_oss_fail_only(self_c, url, headers=None, json=None, **kw):
+                captured.append({"url": url, "json": dict(json or {})})
+                if "groq.com" in url:
+                    return fail_resp
+                return _JsonResp(200, {"choices": [{"message": {"content": "OpenAI fallback succeeded"}}]})
+
+            with patch.object(settings, "AI_PROVIDER", "groq"), \
+                 patch.object(settings, "AI_MODEL", "openai/gpt-oss-120b"), \
+                 patch.object(settings, "GROQ_API_KEY", "gsk_fail_test"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_unused_explicit"), \
+                 patch("httpx.AsyncClient.post", new=_gpt_oss_fail_only):
+                rf_exp = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Explicit fail test?"})
+                self.assertEqual(rf_exp.status_code, 200)
+                self.assertEqual(rf_exp.json()["provider"], "extractive_local")
+                self.assertEqual(len(captured), 1)
+
+            captured.clear()
+            with patch.object(settings, "AI_PROVIDER", "auto"), \
+                 patch.object(settings, "AI_MODEL", "openai/gpt-oss-120b"), \
+                 patch.object(settings, "OPENAI_MODEL", "gpt-4o-mini"), \
+                 patch.object(settings, "GROQ_API_KEY", "gsk_fail_auto"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_fallback_auto"), \
+                 patch("httpx.AsyncClient.post", new=_gpt_oss_fail_only):
+                rf_auto = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Auto fallback test?"})
+                self.assertEqual(rf_auto.status_code, 200)
+                self.assertEqual(rf_auto.json()["provider"], "openai")
+                self.assertEqual(rf_auto.json()["answer"], "OpenAI fallback succeeded")
+                self.assertEqual([c["url"] for c in captured], [
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    "https://api.openai.com/v1/chat/completions",
+                ])
+                self.assertEqual(captured[0]["json"]["max_completion_tokens"], 1200)
+                self.assertIs(captured[0]["json"]["include_reasoning"], False)
+                self.assertEqual(captured[1]["json"]["max_completion_tokens"], 400)
+                self.assertNotIn("include_reasoning", captured[1]["json"])
+                self.assertNotIn("reasoning_effort", captured[1]["json"])
+
+        # 9: Admin AI kill switch blocks GPT-OSS 120B external calls cleanly
+        rate_limiter.reset()
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "0"}}).status_code, 200)
+        try:
+            with patch.object(settings, "AI_PROVIDER", "auto"), \
+                 patch.object(settings, "AI_MODEL", "openai/gpt-oss-120b"), \
+                 patch.object(settings, "GROQ_API_KEY", "gsk_ks_gpt_oss"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_ks"), \
+                 patch("httpx.AsyncClient.post", side_effect=AssertionError("Kill switch must block external HTTP")):
+                ks_sum = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+                self.assertEqual(ks_sum.status_code, 200)
+                self.assertFalse(ks_sum.json()["cached"])
+                self.assertEqual(ks_sum.json()["provider"], "extractive_local")
+
+                ks_ask = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Kill switch check?"})
+                self.assertEqual(ks_ask.status_code, 200)
+                self.assertEqual(ks_ask.json()["provider"], "extractive_local")
+        finally:
+            self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "1"}}).status_code, 200)
 
 
 if __name__ == "__main__":
