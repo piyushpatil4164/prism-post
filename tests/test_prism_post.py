@@ -2268,6 +2268,356 @@ class PrismPostEndToEndTests(unittest.TestCase):
         finally:
             rate_limiter.reset()
 
+    def test_20_stage1_task5_integration_readiness_matrix(self):
+        rate_limiter.reset()
+
+        class _MockJsonResp:
+            def __init__(self, status_code: int, payload: Any, text: str = ""):
+                self.status_code = status_code
+                self._payload = payload
+                self.text = text
+
+            def json(self):
+                if isinstance(self._payload, Exception):
+                    raise self._payload
+                return self._payload
+
+        # Seed dedicated story & post for comprehensive readiness matrix
+        self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+        st_res = self.client.post(
+            "/api/stories",
+            json={
+                "title": "Task 5 Provider Readiness Matrix Story",
+                "summary": "Monsoon drain inspection in Dahanu",
+                "category_id": "cat-issues",
+                "location_id": "loc-dahanu",
+            },
+        )
+        self.assertEqual(st_res.status_code, 201)
+        sid = st_res.json()["story_id"]
+        self.client.post(
+            f"/api/stories/{sid}/updates",
+            json={"update_type": "observation", "headline": "Pump team on site", "body": "Clearing culvert near station."},
+        )
+        post_res = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Traffic slow near Dahanu road",
+                "description": "Single lane open while repair work completes",
+                "category_id": "cat-traffic",
+                "location_id": "loc-dahanu",
+                "language": "en",
+            },
+        )
+        self.assertEqual(post_res.status_code, 201)
+        pid = post_res.json()["post"]["id"]
+
+        observed_calls: list[dict[str, Any]] = []
+        observed_timeouts: list[Any] = []
+        orig_async_client = httpx.AsyncClient
+
+        class _CapturingAsyncClient(orig_async_client):
+            def __init__(self, *args, **kwargs):
+                observed_timeouts.append(kwargs.get("timeout"))
+                super().__init__(*args, **kwargs)
+
+        # 1. Missing API keys & explicit provider isolation
+        with patch("httpx.AsyncClient.post", side_effect=AssertionError("Must not call HTTP without key")):
+            with patch.object(settings, "AI_PROVIDER", "auto"), \
+                 patch.object(settings, "GROQ_API_KEY", ""), \
+                 patch.object(settings, "OPENAI_API_KEY", ""):
+                r_nokey = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Missing keys check?"})
+                self.assertEqual(r_nokey.status_code, 200)
+                self.assertEqual(r_nokey.json()["provider"], "extractive_local")
+
+            with patch.object(settings, "AI_PROVIDER", "groq"), \
+                 patch.object(settings, "GROQ_API_KEY", ""), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_must_not_fallback"):
+                r_nogroq = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Groq key unset check?"})
+                self.assertEqual(r_nogroq.status_code, 200)
+                self.assertEqual(r_nogroq.json()["provider"], "extractive_local")
+
+        # 2. Explicit groq success (never calls OpenAI), custom PRISM_AI_MODEL, prompt/token/timeout bounds
+        async def _llm_ok_capture(self_c, url, headers=None, json=None, **kw):
+            observed_calls.append({"url": url, "headers": headers or {}, "json": json or {}})
+            return _MockJsonResp(200, {"choices": [{"message": {"content": "Grounded answer"}}]})
+
+        observed_calls.clear()
+        observed_timeouts.clear()
+        with patch("httpx.AsyncClient", _CapturingAsyncClient), \
+             patch.object(settings, "AI_PROVIDER", "groq"), \
+             patch.object(settings, "AI_MODEL", "llama-3.3-70b-versatile"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_t5_secret_1"), \
+             patch.object(settings, "OPENAI_API_KEY", "sk_t5_secret_1"), \
+             patch("httpx.AsyncClient.post", new=_llm_ok_capture):
+            r_g = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Explicit groq bounds check?"})
+            self.assertEqual(r_g.status_code, 200)
+            self.assertEqual(r_g.json()["provider"], "groq")
+            self.assertEqual(len(observed_calls), 1)
+            self.assertEqual(observed_calls[0]["url"], "https://api.groq.com/openai/v1/chat/completions")
+            self.assertEqual(observed_calls[0]["json"]["model"], "llama-3.3-70b-versatile")
+            self.assertEqual(observed_calls[0]["json"]["max_tokens"], 400)
+            self.assertLessEqual(len(observed_calls[0]["json"]["messages"][0]["content"]), 1500)
+            self.assertLessEqual(len(observed_calls[0]["json"]["messages"][1]["content"]), 7000)
+            self.assertEqual(observed_timeouts[-1], 12.0)
+
+        # 3. OpenAI 401/403/429/5xx/timeout/invalid JSON/unexpected shapes in explicit openai mode & secret log safety
+        openai_failures = [
+            _MockJsonResp(401, {"error": "sk_log_sentinel_99"}, text="sk_log_sentinel_99"),
+            _MockJsonResp(403, {"error": "forbidden"}, text="sk_log_sentinel_99"),
+            _MockJsonResp(429, {"error": "quota"}, text="sk_log_sentinel_99"),
+            _MockJsonResp(502, {"error": "bad gateway"}, text="sk_log_sentinel_99"),
+            httpx.ReadTimeout("openai timeout"),
+            _MockJsonResp(200, ValueError("bad json")),
+            _MockJsonResp(200, ["unexpected-list"]),
+            _MockJsonResp(200, {"choices": []}),
+            _MockJsonResp(200, {"choices": [{"message": {"content": "   "}}]}),
+        ]
+        for idx, failure in enumerate(openai_failures):
+            rate_limiter.reset()
+            observed_calls.clear()
+
+            async def _openai_fail_only(self_c, url, headers=None, json=None, **kw):
+                observed_calls.append({"url": url})
+                if isinstance(failure, Exception):
+                    raise failure
+                return failure
+
+            with patch.object(settings, "AI_PROVIDER", "openai"), \
+                 patch.object(settings, "GROQ_API_KEY", "gsk_must_not_run"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_log_sentinel_99"), \
+                 patch("httpx.AsyncClient.post", new=_openai_fail_only), \
+                 self.assertLogs("prism_post.ai", level="WARNING") as log_cap:
+                r_of = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": f"OpenAI fail {idx}?"})
+                self.assertEqual(r_of.status_code, 200)
+                self.assertEqual(r_of.json()["provider"], "extractive_local")
+                self.assertNotIn("sk_log_sentinel_99", r_of.text)
+                self.assertNotIn("sk_log_sentinel_99", "\n".join(log_cap.output))
+                self.assertEqual([c["url"] for c in observed_calls], ["https://api.openai.com/v1/chat/completions"])
+
+        # 4. Auto mode: both Groq AND OpenAI fail -> exact 2 calls then extractive_local
+        rate_limiter.reset()
+        observed_calls.clear()
+
+        async def _both_ai_fail(self_c, url, headers=None, json=None, **kw):
+            observed_calls.append({"url": url})
+            if "groq.com" in url:
+                return _MockJsonResp(401, {"error": "gsk_bad"})
+            return _MockJsonResp(503, {"error": "sk_down"})
+
+        with patch.object(settings, "AI_PROVIDER", "auto"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_bad"), \
+             patch.object(settings, "OPENAI_API_KEY", "sk_down"), \
+             patch("httpx.AsyncClient.post", new=_both_ai_fail):
+            r_both = self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": "Both down test?"})
+            self.assertEqual(r_both.status_code, 200)
+            self.assertEqual(r_both.json()["provider"], "extractive_local")
+            self.assertEqual(
+                [c["url"] for c in observed_calls],
+                [
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    "https://api.openai.com/v1/chat/completions",
+                ],
+            )
+
+        # 5. Translation API failure matrix (401/403/429/5xx/timeout/invalid JSON/unexpected shapes)
+        # In explicit translate_api mode, failures MUST NOT call Groq or OpenAI; in auto mode, multi-hop fallback works
+        tr_failures = [
+            _MockJsonResp(401, {"error": "tr_log_sentinel_88"}),
+            _MockJsonResp(403, {"error": "tr_log_sentinel_88"}),
+            _MockJsonResp(429, {"error": "rate_limit"}),
+            _MockJsonResp(502, {"error": "upstream"}),
+            httpx.ReadTimeout("translate timeout"),
+            _MockJsonResp(200, ValueError("bad json")),
+            _MockJsonResp(200, ["not-a-dict"]),
+            _MockJsonResp(200, {"translatedText": 12345}),
+            _MockJsonResp(200, {"translatedText": "   "}),
+        ]
+        for idx, tr_fail in enumerate(tr_failures):
+            rate_limiter.reset()
+            with db_session() as conn:
+                conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+            observed_calls.clear()
+            observed_timeouts.clear()
+
+            async def _tr_api_fail_only(self_c, url, headers=None, json=None, **kw):
+                observed_calls.append({"url": url, "headers": headers or {}, "json": json or {}})
+                if isinstance(tr_fail, Exception):
+                    raise tr_fail
+                return tr_fail
+
+            with patch("httpx.AsyncClient", _CapturingAsyncClient), \
+                 patch.object(settings, "TRANSLATE_PROVIDER", "translate_api"), \
+                 patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+                 patch.object(settings, "TRANSLATE_API_KEY", "tr_log_sentinel_88"), \
+                 patch.object(settings, "GROQ_API_KEY", "gsk_must_not_run"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_must_not_run"), \
+                 patch("httpx.AsyncClient.post", new=_tr_api_fail_only), \
+                 self.assertLogs("prism_post.ai", level="WARNING") as log_cap:
+                rt = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+                self.assertEqual(rt.status_code, 200)
+                self.assertEqual(rt.json()["provider"], "local_fallback")
+                self.assertNotIn("tr_log_sentinel_88", rt.text)
+                self.assertNotIn("tr_log_sentinel_88", "\n".join(log_cap.output))
+                self.assertEqual(len(observed_calls), 1)
+                self.assertEqual(observed_calls[0]["url"], "https://translate.example.test/translate")
+                self.assertEqual(observed_calls[0]["headers"].get("Authorization"), "Bearer tr_log_sentinel_88")
+                self.assertNotIn("api_key", observed_calls[0]["json"])
+                self.assertEqual(observed_timeouts[-1], 10.0)
+
+        # 6. Multi-hop auto fallback: translate_api -> groq -> openai -> local_fallback, plus explicit openai/llm/local
+        rate_limiter.reset()
+        with db_session() as conn:
+            conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+        observed_calls.clear()
+
+        async def _tr_multihop_openai(self_c, url, headers=None, json=None, **kw):
+            observed_calls.append({"url": url})
+            if "translate.example.test" in url:
+                return _MockJsonResp(503, {"error": "down"})
+            if "groq.com" in url:
+                return _MockJsonResp(429, {"error": "quota"})
+            return _MockJsonResp(200, {"choices": [{"message": {"content": '{"title": "OpenAI शीर्षक", "body": "OpenAI विवरण"}'}}]})
+
+        with patch.object(settings, "TRANSLATE_PROVIDER", "auto"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "TRANSLATE_API_KEY", ""), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_tr_hop"), \
+             patch.object(settings, "OPENAI_API_KEY", "sk_tr_hop"), \
+             patch("httpx.AsyncClient.post", new=_tr_multihop_openai):
+            r_mh = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(r_mh.status_code, 200)
+            self.assertEqual(r_mh.json()["provider"], "openai")
+            self.assertEqual(r_mh.json()["translated_title"], "OpenAI शीर्षक")
+            self.assertEqual(
+                [c["url"] for c in observed_calls],
+                [
+                    "https://translate.example.test/translate",
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    "https://api.openai.com/v1/chat/completions",
+                ],
+            )
+
+        # Explicit openai translation & explicit llm translation & explicit local translation & ai_enabled=0 in groq/openai/llm modes
+        for prov_mode, expected_url, expected_prov in (
+            ("openai", "https://api.openai.com/v1/chat/completions", "openai"),
+            ("llm", "https://api.groq.com/openai/v1/chat/completions", "groq"),
+        ):
+            rate_limiter.reset()
+            with db_session() as conn:
+                conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+            observed_calls.clear()
+
+            async def _tr_explicit_llm(self_c, url, headers=None, json=None, **kw):
+                observed_calls.append({"url": url})
+                return _MockJsonResp(200, {"choices": [{"message": {"content": '{"title": "Explicit शीर्षक", "body": "विवरण"}'}}]})
+
+            with patch.object(settings, "TRANSLATE_PROVIDER", prov_mode), \
+                 patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+                 patch.object(settings, "GROQ_API_KEY", "gsk_tr_exp"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_tr_exp"), \
+                 patch("httpx.AsyncClient.post", new=_tr_explicit_llm):
+                rexp = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"})
+                self.assertEqual(rexp.status_code, 200)
+                self.assertEqual(rexp.json()["provider"], expected_prov)
+                self.assertEqual([c["url"] for c in observed_calls], [expected_url])
+
+        with db_session() as conn:
+            conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+        with patch.object(settings, "TRANSLATE_PROVIDER", "local"), \
+             patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_x"), \
+             patch.object(settings, "OPENAI_API_KEY", "sk_x"), \
+             patch("httpx.AsyncClient.post", side_effect=AssertionError("local translation must make 0 HTTP calls")):
+            rloc = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(rloc.status_code, 200)
+            self.assertEqual(rloc.json()["provider"], "local_fallback")
+
+        # 7. Admin ai_enabled toggle invalidates ai_summaries cache and blocks groq/openai/llm translation modes
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        with patch.object(settings, "AI_PROVIDER", "groq"), \
+             patch.object(settings, "GROQ_API_KEY", "gsk_cache_toggle"), \
+             patch("httpx.AsyncClient.post", new=_llm_ok_capture):
+            s_on = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+            self.assertEqual(s_on.status_code, 200)
+            self.assertEqual(s_on.json()["provider"], "groq")
+
+        self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "0"}}).status_code, 200)
+        try:
+            with patch.object(settings, "GROQ_API_KEY", "gsk_cache_toggle"), \
+                 patch.object(settings, "OPENAI_API_KEY", "sk_cache_toggle"), \
+                 patch.object(settings, "TRANSLATE_API_URL", "https://translate.example.test/translate"), \
+                 patch("httpx.AsyncClient.post", side_effect=AssertionError("No external HTTP allowed while ai_enabled=0")):
+                s_toggled_off = self.client.post(f"/api/stories/{sid}/ai-summary", json={"language": "en"})
+                self.assertEqual(s_toggled_off.status_code, 200)
+                self.assertFalse(s_toggled_off.json()["cached"])
+                self.assertEqual(s_toggled_off.json()["provider"], "extractive_local")
+
+                for t_mode in ("groq", "openai", "llm"):
+                    with db_session() as conn:
+                        conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+                    with patch.object(settings, "TRANSLATE_PROVIDER", t_mode):
+                        tr_off_mode = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+                        self.assertEqual(tr_off_mode.status_code, 200)
+                        self.assertEqual(tr_off_mode.json()["provider"], "local_fallback")
+        finally:
+            self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "1"}}).status_code, 200)
+
+        # 8. Authenticated per-user rate limits (story AI ask: 12/60s, translate cache-miss: anon 8/60s & auth 20/60s)
+        rate_limiter.reset()
+        try:
+            self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+            auth_ask_codes = [
+                self.client.post(f"/api/stories/{sid}/ai-ask", json={"question": f"Auth limit {i}?"}).status_code
+                for i in range(13)
+            ]
+            self.assertEqual(auth_ask_codes[:12], [200] * 12)
+            self.assertEqual(auth_ask_codes[12], 429)
+
+            # Anonymous translation cache-miss limit (8/60s) blocks 9th miss, while cache hits still return 200
+            rate_limiter.reset()
+            self.client.post("/api/auth/logout")
+            with db_session() as conn:
+                conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+            warm_hi = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(warm_hi.status_code, 200)
+            for idx in range(8):
+                with db_session() as conn:
+                    conn.execute("DELETE FROM translations WHERE source_id = ? AND target_language = 'mr'", (pid,))
+                if idx < 7:
+                    self.assertEqual(
+                        self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"}).status_code,
+                        200,
+                    )
+                else:
+                    # 1 warm hi miss + 7 mr misses = 8 total anon misses; 8th mr miss (9th overall miss) -> 429
+                    blocked_anon = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "mr"})
+                    self.assertEqual(blocked_anon.status_code, 429)
+                    self.assertIn("retry-after", blocked_anon.headers)
+            cached_hit = self.client.post("/api/translate", json={"source_type": "post", "source_id": pid, "target_language": "hi"})
+            self.assertEqual(cached_hit.status_code, 200)
+            self.assertTrue(cached_hit.json()["cached"])
+
+            # Authenticated translation cache-miss limit (20/60s per user across IPs)
+            rate_limiter.reset()
+            self.client.post("/api/auth/login", json={"identifier": "ananya_palghar", "password": "NewPassword123"})
+            with patch.dict(os.environ, {"RAILWAY_ENVIRONMENT": "production", "PRISM_BASE_URL": "https://prism.example"}):
+                for i in range(21):
+                    with db_session() as conn:
+                        conn.execute("DELETE FROM translations WHERE source_id = ?", (pid,))
+                    rt_auth = self.client.post(
+                        "/api/translate",
+                        headers={"x-real-ip": f"203.0.113.{10 + i}"},
+                        json={"source_type": "post", "source_id": pid, "target_language": "hi"},
+                    )
+                    if i < 20:
+                        self.assertEqual(rt_auth.status_code, 200)
+                    else:
+                        self.assertEqual(rt_auth.status_code, 429)
+                        self.assertIn("retry-after", rt_auth.headers)
+        finally:
+            rate_limiter.reset()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
