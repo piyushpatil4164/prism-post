@@ -1,20 +1,38 @@
+import hashlib
+import hmac
 import io
+import logging
 import math
 import os
 import re
+import secrets
 import smtplib
+import time
 from datetime import datetime
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import anyio
+import httpx
 from PIL import Image, ImageOps
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException
 
 from app.config import settings
 from app.database import new_id
+
+email_logger = logging.getLogger("prism_post.email")
+
+VALID_EMAIL_PROVIDERS = {"auto", "apps_script", "smtp", "disabled"}
+VALID_TRANSACTIONAL_EMAIL_TYPES = {"verify_email", "resend_verification", "password_reset", "transactional"}
+_EMAIL_SINGLE_ADDR_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
+_APPS_SCRIPT_TIMEOUT_SECONDS = 12.0
+_MAX_EMAIL_SUBJECT_CHARS = 200
+_MAX_EMAIL_BODY_CHARS = 4000
+_MAX_APPS_SCRIPT_REDIRECTS = 3
+_ALLOWED_APPS_SCRIPT_HOSTS = {"script.google.com", "script.googleusercontent.com"}
 
 HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]{2,40})")
 _ISO_DATE_RE = re.compile(
@@ -191,19 +209,242 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 def send_email_or_log(to_email: str, subject: str, body: str) -> bool:
     """Send email via SMTP when configured; returns True if SMTP sent, False if running in local preview mode."""
-    if not settings.SMTP_HOST:
+    smtp_host = settings.get_smtp_host()
+    if not smtp_host:
         return False
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = settings.SMTP_FROM
     msg["To"] = to_email
     msg.set_content(body)
-    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as server:
+    with smtplib.SMTP(smtp_host, settings.SMTP_PORT, timeout=10) as server:
         server.starttls()
         if settings.SMTP_USER:
             server.login(settings.SMTP_USER, settings.SMTP_PASS)
         server.send_message(msg)
     return True
+
+
+def _validate_apps_script_endpoint_url(url: str) -> str | None:
+    """Validate that the configured Apps Script URL targets Google's HTTPS /macros/s/.../exec endpoint."""
+    cleaned = (url or "").strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return None
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme != "https"
+        or host != "script.google.com"
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+        or not parsed.path.startswith("/macros/s/")
+        or not parsed.path.endswith("/exec")
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    return cleaned
+
+
+def _is_trusted_apps_script_redirect(url: Any) -> bool:
+    if not url:
+        return False
+    parsed = urlsplit(str(url))
+    host = (parsed.hostname or "").lower()
+    return (
+        parsed.scheme == "https"
+        and host in _ALLOWED_APPS_SCRIPT_HOSTS
+        and parsed.port is None
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def _validate_transactional_email(
+    to_email: str,
+    subject: str,
+    body: str,
+    email_type: str,
+) -> tuple[str, str, str, str] | None:
+    clean_to = (to_email or "").strip()
+    if (
+        not clean_to
+        or len(clean_to) > 254
+        or any(ch in clean_to for ch in "\r\n,;<>")
+        or not _EMAIL_SINGLE_ADDR_RE.match(clean_to)
+    ):
+        return None
+    clean_type = (email_type or "transactional").strip().lower()
+    if clean_type not in VALID_TRANSACTIONAL_EMAIL_TYPES:
+        return None
+    clean_subject = re.sub(r"[\r\n]+", " ", (subject or "").strip())
+    if not clean_subject or len(clean_subject) > _MAX_EMAIL_SUBJECT_CHARS:
+        return None
+    clean_body = (body or "").strip()
+    if not clean_body or len(clean_body) > _MAX_EMAIL_BODY_CHARS:
+        return None
+    return clean_to, clean_subject, clean_body, clean_type
+
+
+def build_apps_script_email_payload(
+    *,
+    to_email: str,
+    subject: str,
+    body: str,
+    email_type: str,
+    secret: str,
+    timestamp: int | None = None,
+    nonce: str | None = None,
+) -> dict[str, Any]:
+    """Build signed HTTPS payload for Google Apps Script with timestamp + nonce replay protection."""
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    req_nonce = nonce or secrets.token_urlsafe(16)
+    subject_hash = hashlib.sha256(subject.encode("utf-8")).hexdigest()
+    body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    canonical = f"{ts}\n{req_nonce}\n{email_type}\n{to_email}\n{subject_hash}\n{body_hash}"
+    signature = hmac.new(secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    return {
+        "to": to_email,
+        "subject": subject,
+        "body": body,
+        "email_type": email_type,
+        "timestamp": ts,
+        "nonce": req_nonce,
+        "signature": signature,
+    }
+
+
+def _resolve_email_provider() -> str:
+    mode = settings.get_email_provider()
+    if mode in {"disabled", "none", "off"}:
+        return "disabled"
+    if mode not in VALID_EMAIL_PROVIDERS:
+        email_logger.warning("Unsupported EMAIL_PROVIDER setting '%s'; disabling outbound email", mode[:32])
+        return "disabled"
+    has_apps_script = bool(settings.get_apps_script_email_url() and settings.get_apps_script_email_secret())
+    has_smtp = bool(settings.get_smtp_host())
+    if mode == "apps_script":
+        return "apps_script" if has_apps_script else "disabled"
+    if mode == "smtp":
+        return "smtp" if has_smtp else "disabled"
+    if has_apps_script:
+        return "apps_script"
+    if has_smtp:
+        return "smtp"
+    return "disabled"
+
+
+async def _send_via_apps_script(
+    to_email: str,
+    subject: str,
+    body: str,
+    email_type: str,
+) -> bool:
+    endpoint_url = _validate_apps_script_endpoint_url(settings.get_apps_script_email_url())
+    secret = settings.get_apps_script_email_secret()
+    if not endpoint_url or not secret:
+        email_logger.warning("Apps Script email URL/secret missing or invalid; email skipped")
+        return False
+
+    payload = build_apps_script_email_payload(
+        to_email=to_email,
+        subject=subject,
+        body=body,
+        email_type=email_type,
+        secret=secret,
+    )
+    expected_nonce = payload["nonce"]
+    current_url = endpoint_url
+
+    try:
+        async with httpx.AsyncClient(timeout=_APPS_SCRIPT_TIMEOUT_SECONDS, follow_redirects=False) as client:
+            resp = await client.post(
+                current_url,
+                json=payload,
+                headers={"Accept": "application/json"},
+            )
+            hops = 0
+            while resp.status_code in {301, 302, 303}:
+                if hops >= _MAX_APPS_SCRIPT_REDIRECTS:
+                    email_logger.warning("Apps Script email delivery aborted after excessive redirects")
+                    return False
+                location = (resp.headers.get("location") or "").strip()
+                if not location:
+                    email_logger.warning("Apps Script redirect missing Location header (HTTP %d)", resp.status_code)
+                    return False
+                next_url = urljoin(current_url, location)
+                if not _is_trusted_apps_script_redirect(next_url):
+                    email_logger.warning("Apps Script redirect blocked due to untrusted target host")
+                    return False
+                current_url = next_url
+                hops += 1
+                # Convert POST->GET on 301/302/303 so signed body is sent only to script.google.com
+                resp = await client.get(current_url, headers={"Accept": "application/json"})
+
+            if resp.status_code in {307, 308}:
+                email_logger.warning("Apps Script email delivery rejected unexpected redirect status HTTP %d", resp.status_code)
+                return False
+    except httpx.TimeoutException:
+        email_logger.warning("Apps Script email delivery timed out (%s)", email_type)
+        return False
+    except httpx.HTTPError as exc:
+        email_logger.warning("Apps Script email delivery HTTP failure (%s)", type(exc).__name__)
+        return False
+
+    resp_url = getattr(resp, "url", None)
+    if resp_url and not _is_trusted_apps_script_redirect(resp_url):
+        email_logger.warning("Apps Script final response originated from untrusted URL")
+        return False
+
+    if resp.status_code != 200:
+        email_logger.warning("Apps Script email delivery returned HTTP %d", resp.status_code)
+        return False
+
+    try:
+        data = resp.json()
+    except ValueError:
+        email_logger.warning("Apps Script email delivery returned non-JSON response")
+        return False
+
+    if not isinstance(data, dict) or data.get("status") != "success":
+        err_code = str(data.get("code", "unknown_error"))[:40] if isinstance(data, dict) else "invalid_payload"
+        email_logger.warning("Apps Script email delivery failed (%s)", err_code)
+        return False
+
+    if "nonce" in data and not secrets.compare_digest(str(data.get("nonce", "")), expected_nonce):
+        email_logger.warning("Apps Script response failed nonce verification")
+        return False
+
+    return True
+
+
+async def send_email_async(
+    to_email: str,
+    subject: str,
+    body: str,
+    *,
+    email_type: str = "transactional",
+) -> bool:
+    """Send transactional email outside DB transactions via configured Apps Script or SMTP provider."""
+    provider = _resolve_email_provider()
+    if provider == "disabled":
+        return False
+
+    validated = _validate_transactional_email(to_email, subject, body, email_type)
+    if not validated:
+        email_logger.warning("Transactional email rejected local validation (%s)", email_type)
+        return False
+    clean_to, clean_subject, clean_body, clean_type = validated
+
+    if provider == "apps_script":
+        return await _send_via_apps_script(clean_to, clean_subject, clean_body, clean_type)
+
+    try:
+        return await anyio.to_thread.run_sync(send_email_or_log, clean_to, clean_subject, clean_body)
+    except Exception as exc:
+        email_logger.warning("SMTP email delivery failed (%s)", type(exc).__name__)
+        return False
 
 
 def _detect_video_signature(head: bytes, content_type: str) -> tuple[bool, str]:

@@ -67,7 +67,10 @@ class Settings:
         "GOOGLE_REDIRECT_URI", f"{BASE_URL}/api/auth/google/callback"
     ).strip()
 
-    # Optional SMTP email delivery
+    # Optional transactional email delivery (Google Apps Script Web App or SMTP)
+    EMAIL_PROVIDER: str = os.getenv("EMAIL_PROVIDER", "auto").strip().lower() or "auto"
+    APPS_SCRIPT_EMAIL_URL: str = os.getenv("APPS_SCRIPT_EMAIL_URL", "").strip()
+    APPS_SCRIPT_EMAIL_SECRET: str = os.getenv("APPS_SCRIPT_EMAIL_SECRET", "").strip()
     SMTP_HOST: str = os.getenv("SMTP_HOST", "").strip()
     SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
     SMTP_USER: str = os.getenv("SMTP_USER", "").strip()
@@ -85,6 +88,10 @@ class Settings:
     TRANSLATE_API_KEY: str = os.getenv("TRANSLATE_API_KEY", "").strip()
 
     _DEFAULTS: dict[str, str] = {
+        "EMAIL_PROVIDER": "auto",
+        "APPS_SCRIPT_EMAIL_URL": "",
+        "APPS_SCRIPT_EMAIL_SECRET": "",
+        "SMTP_HOST": "",
         "AI_PROVIDER": "auto",
         "GROQ_API_KEY": "",
         "OPENAI_API_KEY": "",
@@ -104,6 +111,32 @@ class Settings:
         if env_val is not None:
             return env_val.strip() or default
         return default
+
+    def get_email_provider(self) -> str:
+        return self._effective("EMAIL_PROVIDER", "EMAIL_PROVIDER").lower()
+
+    def get_apps_script_email_url(self) -> str:
+        return self._effective("APPS_SCRIPT_EMAIL_URL", "APPS_SCRIPT_EMAIL_URL")
+
+    def get_apps_script_email_secret(self) -> str:
+        return self._effective("APPS_SCRIPT_EMAIL_SECRET", "APPS_SCRIPT_EMAIL_SECRET")
+
+    def get_smtp_host(self) -> str:
+        return self._effective("SMTP_HOST", "SMTP_HOST")
+
+    def is_email_configured(self) -> bool:
+        mode = self.get_email_provider()
+        has_apps_script = bool(self.get_apps_script_email_url() and self.get_apps_script_email_secret())
+        has_smtp = bool(self.get_smtp_host())
+        if mode in {"disabled", "none", "off"}:
+            return False
+        if mode == "apps_script":
+            return has_apps_script
+        if mode == "smtp":
+            return has_smtp
+        if mode == "auto":
+            return has_apps_script or has_smtp
+        return False
 
     def get_ai_provider(self) -> str:
         return self._effective("AI_PROVIDER", "PRISM_AI_PROVIDER").lower()

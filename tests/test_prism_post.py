@@ -225,7 +225,9 @@ class PrismPostEndToEndTests(unittest.TestCase):
             self.assertEqual(self.client.get("/api/auth/me").json()["user"]["username"], "ananya_palghar")
 
             # 4. When SMTP succeeds, tokens are never leaked even if PRISM_ALLOW_DEV_TOKENS=1
-            with patch("app.routes_auth.send_email_or_log", return_value=True):
+            with patch.object(settings, "EMAIL_PROVIDER", "smtp"), \
+                 patch.object(settings, "SMTP_HOST", "smtp.example.local"), \
+                 patch("app.utils.send_email_or_log", return_value=True):
                 fp_smtp = self.client.post("/api/auth/forgot-password", json={"email": "ananya@example.com"})
                 self.assertEqual(fp_smtp.status_code, 200)
                 self.assertTrue(fp_smtp.json()["sent"])
@@ -2820,6 +2822,625 @@ class PrismPostEndToEndTests(unittest.TestCase):
                 self.assertEqual(ks_ask.json()["provider"], "extractive_local")
         finally:
             self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "1"}}).status_code, 200)
+
+    def test_22_apps_script_email_integration_and_security(self):
+        import hashlib
+        import hmac
+        import json as _json
+        import logging as _logging
+
+        from app.utils import build_apps_script_email_payload, send_email_async
+
+        script_url = "https://script.google.com/macros/s/AKfycbTestRelayDeployment123/exec"
+        shared_secret = "prism-test-shared-secret-value-9876543210"
+        echo_url = "https://script.googleusercontent.com/macros/echo?user_content_key=abc123"
+
+        # 1. Explicit EMAIL_PROVIDER=apps_script isolation & configuration check
+        with patch.object(settings, "EMAIL_PROVIDER", "apps_script"), \
+             patch.object(settings, "APPS_SCRIPT_EMAIL_URL", ""), \
+             patch.object(settings, "APPS_SCRIPT_EMAIL_SECRET", ""), \
+             patch.object(settings, "SMTP_HOST", "smtp.ignored.local"):
+            self.assertFalse(settings.is_email_configured())
+
+        with patch.object(settings, "EMAIL_PROVIDER", "apps_script"), \
+             patch.object(settings, "APPS_SCRIPT_EMAIL_URL", script_url), \
+             patch.object(settings, "APPS_SCRIPT_EMAIL_SECRET", shared_secret):
+            self.assertTrue(settings.is_email_configured())
+
+        # 2. Signed payload verification, replay nonces, and redirect-safe MockTransport
+        captured_requests = []
+        seen_nonces = set()
+
+        def _make_apps_script_transport(mode="success"):
+            def _handler(request: httpx.Request) -> httpx.Response:
+                body_bytes = request.content or b""
+                captured_requests.append(
+                    {
+                        "method": request.method,
+                        "url": str(request.url),
+                        "headers": dict(request.headers),
+                        "body": body_bytes.decode("utf-8", errors="replace"),
+                    }
+                )
+                if request.method == "POST" and str(request.url) == script_url:
+                    payload = _json.loads(body_bytes.decode("utf-8"))
+                    if mode == "redirect_evil":
+                        return httpx.Response(302, headers={"Location": "https://evil.example.com/steal"})
+                    if mode == "redirect_login":
+                        return httpx.Response(302, headers={"Location": "https://accounts.google.com/ServiceLogin"})
+                    if mode == "http_500":
+                        return httpx.Response(500, text="<html>Internal Server Error</html>")
+                    if mode == "non_json":
+                        return httpx.Response(200, text="<html>not json</html>")
+                    if mode == "timeout":
+                        raise httpx.ReadTimeout("Simulated Apps Script timeout", request=request)
+                    seen_nonces.add(payload["nonce"])
+                    redirect_target = f"{echo_url}&n={payload['nonce']}"
+                    return httpx.Response(302, headers={"Location": redirect_target})
+
+                if request.method == "GET" and str(request.url).startswith(echo_url):
+                    req_nonce = str(request.url).split("&n=")[-1]
+                    if mode == "unauthorized":
+                        return httpx.Response(200, json={"status": "error", "code": "unauthorized"})
+                    if mode == "replay_detected":
+                        return httpx.Response(200, json={"status": "error", "code": "replay_detected"})
+                    if mode == "replay_store_error":
+                        return httpx.Response(200, json={"status": "error", "code": "replay_store_error"})
+                    if mode == "replay_store_full":
+                        return httpx.Response(200, json={"status": "error", "code": "replay_store_full"})
+                    if mode == "quota_exceeded":
+                        return httpx.Response(200, json={"status": "error", "code": "quota_exceeded"})
+                    if mode == "bad_nonce_echo":
+                        return httpx.Response(200, json={"status": "success", "nonce": "tampered-nonce-value"})
+                    return httpx.Response(200, json={"status": "success", "nonce": req_nonce, "remaining_quota": 99})
+
+                return httpx.Response(404, text="unexpected")
+
+            return httpx.MockTransport(_handler)
+
+        active_transport = [None]
+
+        class _MockRedirectClient(httpx.AsyncClient):
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = active_transport[0]()
+                super().__init__(*args, **kwargs)
+
+        # Capture email logs to guarantee zero secret/token leakage
+        log_records = []
+
+        class _ListHandler(_logging.Handler):
+            def emit(self, record):
+                log_records.append(self.format(record))
+
+        email_log = _logging.getLogger("prism_post.email")
+        auth_log = _logging.getLogger("prism_post.auth")
+        list_handler = _ListHandler()
+        email_log.addHandler(list_handler)
+        auth_log.addHandler(list_handler)
+
+        self.client.post("/api/auth/logout")
+        orig_env = {k: os.environ.get(k) for k in ("PRISM_ENV", "PRISM_ALLOW_DEV_TOKENS", "PRISM_BASE_URL")}
+        try:
+            os.environ["PRISM_ENV"] = "production"
+            os.environ["PRISM_ALLOW_DEV_TOKENS"] = "1"  # Ignored in production
+            os.environ["PRISM_BASE_URL"] = "https://prism-post-web-production.up.railway.app"
+
+            with patch.object(settings, "EMAIL_PROVIDER", "apps_script"), \
+                 patch.object(settings, "APPS_SCRIPT_EMAIL_URL", script_url), \
+                 patch.object(settings, "APPS_SCRIPT_EMAIL_SECRET", shared_secret):
+
+                # A. End-to-end registration, resend verification, and forgot-password over 302 redirect
+                active_transport[0] = lambda: _make_apps_script_transport("success")
+                with patch("app.utils.httpx.AsyncClient", _MockRedirectClient):
+                    reg = self.client.post(
+                        "/api/auth/register",
+                        json={
+                            "username": "apps_script_user",
+                            "display_name": "Apps Script Reporter",
+                            "email": "apps_script_user@example.com",
+                            "password": "Password123",
+                            "location_id": "loc-palghar",
+                        },
+                    )
+                    self.assertEqual(reg.status_code, 201)
+                    reg_data = reg.json()
+                    self.assertTrue(reg_data["verification_sent"])
+                    self.assertNotIn("dev_verification_token", reg_data)
+                    self.assertNotIn("dev_verification_url", reg_data)
+
+                    # Extract and verify link sent in email body (mirrors real inbox link)
+                    post_reg = [c for c in captured_requests if c["method"] == "POST"][0]
+                    post_reg_json = _json.loads(post_reg["body"])
+                    self.assertNotIn(shared_secret, post_reg["body"])
+                    self.assertEqual(post_reg_json["email_type"], "verify_email")
+                    self.assertEqual(post_reg_json["to"], "apps_script_user@example.com")
+                    self.assertIn("?verify_token=", post_reg_json["body"])
+                    verify_token = post_reg_json["body"].split("?verify_token=")[1].strip().splitlines()[0]
+
+                    # Verify cryptographic HMAC signature & timestamp/nonce structure
+                    sub_hash = hashlib.sha256(post_reg_json["subject"].encode("utf-8")).hexdigest()
+                    body_hash = hashlib.sha256(post_reg_json["body"].encode("utf-8")).hexdigest()
+                    canonical = (
+                        f"{post_reg_json['timestamp']}\n{post_reg_json['nonce']}\n"
+                        f"{post_reg_json['email_type']}\n{post_reg_json['to']}\n{sub_hash}\n{body_hash}"
+                    )
+                    expected_sig = hmac.new(
+                        shared_secret.encode("utf-8"), canonical.encode("utf-8"), hashlib.sha256
+                    ).hexdigest()
+                    self.assertEqual(post_reg_json["signature"], expected_sig)
+
+                    # Redirect GET must NOT re-send the POST payload/signature
+                    get_reg = [c for c in captured_requests if c["method"] == "GET"][0]
+                    self.assertTrue(get_reg["url"].startswith(echo_url))
+                    self.assertEqual(get_reg["body"], "")
+
+                    # Verify email using link token + confirm single-use
+                    ver_ok = self.client.post("/api/auth/verify-email", json={"token": verify_token})
+                    self.assertEqual(ver_ok.status_code, 200)
+                    self.assertEqual(self.client.post("/api/auth/verify-email", json={"token": verify_token}).status_code, 400)
+
+                    # Resend verification on another unverified user
+                    self.client.post("/api/auth/logout")
+                    reg2 = self.client.post(
+                        "/api/auth/register",
+                        json={
+                            "username": "apps_resend_user",
+                            "display_name": "Resend User",
+                            "email": "apps_resend@example.com",
+                            "password": "Password123",
+                            "location_id": "loc-mumbai",
+                        },
+                    )
+                    self.assertEqual(reg2.status_code, 201)
+                    resend_ok = self.client.post("/api/auth/resend-verification")
+                    self.assertEqual(resend_ok.status_code, 200)
+                    self.assertTrue(resend_ok.json()["sent"])
+                    self.assertNotIn("dev_verification_token", resend_ok.json())
+
+                    # Unknown email forgot-password preserves anti-enumeration and makes ZERO relay calls
+                    before_unknown_count = len(captured_requests)
+                    fp_unknown = self.client.post("/api/auth/forgot-password", json={"email": "nobody_exists@example.com"})
+                    self.assertEqual(fp_unknown.status_code, 200)
+                    self.assertEqual(len(captured_requests), before_unknown_count)
+
+                    # Registered user forgot-password sends email with ?reset_token= link
+                    fp_ok = self.client.post("/api/auth/forgot-password", json={"email": "apps_script_user@example.com"})
+                    self.assertEqual(fp_ok.status_code, 200)
+                    self.assertTrue(fp_ok.json()["sent"])
+                    self.assertNotIn("dev_reset_token", fp_ok.json())
+
+                    last_post = [c for c in captured_requests if c["method"] == "POST"][-1]
+                    last_json = _json.loads(last_post["body"])
+                    self.assertEqual(last_json["email_type"], "password_reset")
+                    reset_token = last_json["body"].split("?reset_token=")[1].strip().splitlines()[0]
+
+                    # Reset password link works + invalidates single-use token + login succeeds
+                    rp_ok = self.client.post("/api/auth/reset-password", json={"token": reset_token, "password": "UpdatedPass123"})
+                    self.assertEqual(rp_ok.status_code, 200)
+                    self.assertEqual(
+                        self.client.post("/api/auth/reset-password", json={"token": reset_token, "password": "UpdatedPass456"}).status_code,
+                        400,
+                    )
+                    login_ok = self.client.post(
+                        "/api/auth/login",
+                        json={"identifier": "apps_script_user@example.com", "password": "UpdatedPass123"},
+                    )
+                    self.assertEqual(login_ok.status_code, 200)
+
+                    # All requests used distinct nonces (replay protection)
+                    all_post_nonces = [_json.loads(c["body"])["nonce"] for c in captured_requests if c["method"] == "POST"]
+                    self.assertEqual(len(all_post_nonces), len(set(all_post_nonces)))
+
+                # B. Failure modes: unauthorized secret, replay, quota exhausted, timeout, 500, non-JSON, bad nonce, unsafe redirects
+                for fail_mode in (
+                    "unauthorized",
+                    "replay_detected",
+                    "replay_store_error",
+                    "replay_store_full",
+                    "quota_exceeded",
+                    "timeout",
+                    "http_500",
+                    "non_json",
+                    "bad_nonce_echo",
+                    "redirect_evil",
+                    "redirect_login",
+                ):
+                    rate_limiter.reset()
+                    captured_requests.clear()
+                    active_transport[0] = lambda m=fail_mode: _make_apps_script_transport(m)
+                    with patch("app.utils.httpx.AsyncClient", _MockRedirectClient):
+                        fp_fail = self.client.post(
+                            "/api/auth/forgot-password",
+                            json={"email": "apps_script_user@example.com"},
+                        )
+                        self.assertEqual(fp_fail.status_code, 503, f"Expected 503 for mode={fail_mode}")
+                        self.assertNotIn("dev_reset_token", fp_fail.json())
+                        self.assertNotIn(shared_secret, fp_fail.text)
+                        if fail_mode in ("redirect_evil", "redirect_login"):
+                            # Untrusted redirect must be blocked BEFORE issuing follow-up GET
+                            self.assertFalse(any(c["method"] == "GET" for c in captured_requests))
+
+                # Registration under quota exhaustion still creates account safely without leaking tokens
+                rate_limiter.reset()
+                active_transport[0] = lambda: _make_apps_script_transport("quota_exceeded")
+                with patch("app.utils.httpx.AsyncClient", _MockRedirectClient):
+                    reg_q = self.client.post(
+                        "/api/auth/register",
+                        json={
+                            "username": "quota_safe_user",
+                            "display_name": "Quota Safe",
+                            "email": "quota_safe@example.com",
+                            "password": "Password123",
+                            "location_id": "loc-palghar",
+                        },
+                    )
+                    self.assertEqual(reg_q.status_code, 201)
+                    self.assertFalse(reg_q.json()["verification_sent"])
+                    self.assertNotIn("dev_verification_token", reg_q.json())
+                    self.assertNotIn(shared_secret, reg_q.text)
+
+                # Invalid recipient / URL validation fails locally with zero HTTP calls
+                with patch("app.utils.httpx.AsyncClient", _MockRedirectClient):
+                    captured_requests.clear()
+                    bad_recip = asyncio.run(send_email_async("a@b.com,c@d.com", "Subj", "Body", email_type="verify_email"))
+                    self.assertFalse(bad_recip)
+                    self.assertEqual(len(captured_requests), 0)
+
+                with patch.object(settings, "APPS_SCRIPT_EMAIL_URL", "https://untrusted.example.com/exec"), \
+                     patch("app.utils.httpx.AsyncClient", _MockRedirectClient):
+                    captured_requests.clear()
+                    bad_url = asyncio.run(send_email_async("ok@example.com", "Subj", "Body", email_type="verify_email"))
+                    self.assertFalse(bad_url)
+                    self.assertEqual(len(captured_requests), 0)
+
+                # C. Verify email HTTP calls execute OUTSIDE SQLite write transactions (no DB lock during network I/O)
+                from app.database import run_db_async
+
+                async def _check_db_unlocked_during_email(to_email, subject, body, *, email_type="transactional"):
+                    def _concurrent_write(conn):
+                        conn.execute(
+                            "UPDATE users SET updated_at = updated_at WHERE email = ?",
+                            ("apps_script_user@example.com",),
+                        )
+                        return True
+                    return await run_db_async(_concurrent_write)
+
+                rate_limiter.reset()
+                with patch("app.routes_auth.send_email_async", side_effect=_check_db_unlocked_during_email):
+                    fp_nolock = self.client.post(
+                        "/api/auth/forgot-password",
+                        json={"email": "apps_script_user@example.com"},
+                    )
+                    self.assertEqual(fp_nolock.status_code, 200)
+                    self.assertTrue(fp_nolock.json()["sent"])
+
+            # D. Verify logs never exposed shared secret or raw tokens
+            joined_logs = "\n".join(log_records)
+            self.assertNotIn(shared_secret, joined_logs)
+            self.assertNotIn("?verify_token=", joined_logs)
+            self.assertNotIn("?reset_token=", joined_logs)
+
+            # E. Rollback test: EMAIL_PROVIDER=disabled cleanly disables email while login & Google OAuth status remain intact
+            with patch.object(settings, "EMAIL_PROVIDER", "disabled"), \
+                 patch.object(settings, "APPS_SCRIPT_EMAIL_URL", script_url), \
+                 patch.object(settings, "APPS_SCRIPT_EMAIL_SECRET", shared_secret):
+                self.assertFalse(settings.is_email_configured())
+                fp_dis = self.client.post("/api/auth/forgot-password", json={"email": "apps_script_user@example.com"})
+                self.assertEqual(fp_dis.status_code, 503)
+                login_dis = self.client.post(
+                    "/api/auth/login",
+                    json={"identifier": "apps_script_user@example.com", "password": "UpdatedPass123"},
+                )
+                self.assertEqual(login_dis.status_code, 200)
+                self.assertEqual(self.client.get("/api/auth/google").status_code, 501)
+        finally:
+            email_log.removeHandler(list_handler)
+            auth_log.removeHandler(list_handler)
+            for k, val in orig_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
+
+    def test_23_apps_script_code_gs_replay_protection_and_storage(self):
+        import json as _json
+        import subprocess
+        import time as _time
+
+        from app.utils import build_apps_script_email_payload
+
+        code_gs_path = Path(__file__).resolve().parent.parent / "docs" / "google_apps_script" / "Code.gs"
+        code_gs_source = code_gs_path.read_text(encoding="utf-8")
+        # Confirm ephemeral CacheService is completely removed
+        self.assertNotIn("CacheService", code_gs_source)
+
+        secret = "prism-codegs-secret-9876543210-abcdef"
+        now_sec = int(_time.time())
+
+        payload_1 = build_apps_script_email_payload(
+            to_email="reporter1@example.com",
+            subject="Verify your Prism Post email",
+            body="Open link: https://prism-post-web-production.up.railway.app/?verify_token=tok1",
+            email_type="verify_email",
+            secret=secret,
+            timestamp=now_sec,
+            nonce="NonceFirstAccept_0001",
+        )
+        payload_2 = build_apps_script_email_payload(
+            to_email="reporter2@example.com",
+            subject="Prism Post Password Reset",
+            body="Open link: https://prism-post-web-production.up.railway.app/?reset_token=tok2",
+            email_type="password_reset",
+            secret=secret,
+            timestamp=now_sec,
+            nonce="NonceSecondAccept_002",
+        )
+        payload_tampered = dict(payload_1, body="Tampered body!")
+        payload_expired_ts = build_apps_script_email_payload(
+            to_email="reporter1@example.com",
+            subject="Verify your Prism Post email",
+            body="Old timestamp body",
+            email_type="verify_email",
+            secret=secret,
+            timestamp=now_sec - 400,
+            nonce="NonceExpiredTs_00003",
+        )
+        payload_overflow = build_apps_script_email_payload(
+            to_email="reporter3@example.com",
+            subject="Verify your Prism Post email",
+            body="Quota limit test body",
+            email_type="verify_email",
+            secret=secret,
+            timestamp=now_sec,
+            nonce="NonceStorageLimit_004",
+        )
+
+        # Execute the real Code.gs inside Node.js V8 with mocked Apps Script Services
+        node_driver = r"""
+const fs = require("fs");
+const vm = require("vm");
+const crypto = require("crypto");
+const assert = require("assert");
+
+const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
+const codeSource = fs.readFileSync(cfg.codePath, "utf8");
+
+function makeHarness(initialProps = {}, options = {}) {
+  const store = Object.assign({}, initialProps);
+  const sentEmails = [];
+  let lockHeld = false;
+  let lockWaitCalls = 0;
+  let lockReleaseCalls = 0;
+  let quotaRemaining = options.quotaRemaining ?? 100;
+
+  function toSignedBytes(buf) {
+    return Array.from(buf, (b) => (b > 127 ? b - 256 : b));
+  }
+
+  const sandbox = {
+    Math, Number, String, Boolean, Object, Array, JSON, Date, RegExp, Error, isFinite,
+    PropertiesService: {
+      getScriptProperties() {
+        return {
+          getProperty(k) {
+            if (options.failOnGet && k === "PRISM_USED_NONCES") {
+              throw new Error("Simulated PropertiesService read failure");
+            }
+            return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
+          },
+          setProperty(k, v) {
+            if (options.failOnSet && k === "PRISM_USED_NONCES") {
+              throw new Error("Simulated PropertiesService write failure");
+            }
+            store[k] = String(v);
+          }
+        };
+      }
+    },
+    LockService: {
+      getScriptLock() {
+        return {
+          waitLock(ms) {
+            lockWaitCalls += 1;
+            if (options.failLock) {
+              throw new Error("Could not obtain lock after " + ms + "ms");
+            }
+            assert.strictEqual(lockHeld, false, "Concurrent critical section overlap detected");
+            lockHeld = true;
+            if (typeof options.onLockAcquired === "function") {
+              options.onLockAcquired(store);
+            }
+          },
+          releaseLock() {
+            lockReleaseCalls += 1;
+            lockHeld = false;
+          }
+        };
+      }
+    },
+    ContentService: {
+      MimeType: { JSON: "application/json" },
+      createTextOutput(txt) {
+        return {
+          _txt: txt,
+          _mime: null,
+          setMimeType(m) { this._mime = m; return this; },
+          getContent() { return this._txt; }
+        };
+      }
+    },
+    Utilities: {
+      Charset: { UTF_8: "UTF-8" },
+      DigestAlgorithm: { SHA_256: "SHA_256" },
+      computeDigest(alg, val) {
+        assert.strictEqual(alg, "SHA_256");
+        return toSignedBytes(crypto.createHash("sha256").update(String(val), "utf8").digest());
+      },
+      computeHmacSha256Signature(val, key) {
+        return toSignedBytes(crypto.createHmac("sha256", String(key)).update(String(val), "utf8").digest());
+      }
+    },
+    MailApp: {
+      getRemainingDailyQuota() { return quotaRemaining; },
+      sendEmail(msg) {
+        quotaRemaining = Math.max(0, quotaRemaining - 1);
+        sentEmails.push(msg);
+      }
+    }
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(codeSource, sandbox, { filename: "Code.gs" });
+
+  function callPost(payloadObj) {
+    const res = sandbox.doPost({ postData: { contents: JSON.stringify(payloadObj) } });
+    return JSON.parse(res.getContent());
+  }
+
+  return {
+    store,
+    sentEmails,
+    callPost,
+    stats: () => ({ lockHeld, lockWaitCalls, lockReleaseCalls, quotaRemaining })
+  };
+}
+
+// 1. First-time nonce acceptance + HMAC verification
+const h1 = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret });
+const r1 = h1.callPost(cfg.payload1);
+assert.strictEqual(r1.status, "success");
+assert.strictEqual(r1.nonce, cfg.payload1.nonce);
+assert.strictEqual(h1.sentEmails.length, 1);
+const saved1 = JSON.parse(h1.store.PRISM_USED_NONCES);
+assert.ok(saved1[cfg.payload1.nonce] >= cfg.nowSec + 360);
+assert.strictEqual(h1.stats().lockHeld, false);
+assert.strictEqual(h1.stats().lockWaitCalls, 1);
+assert.strictEqual(h1.stats().lockReleaseCalls, 1);
+
+// 2. Duplicate nonce rejection (persisted across fresh VM / cold restart via PropertiesService)
+const h2 = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: h1.store.PRISM_USED_NONCES });
+const rDup = h2.callPost(cfg.payload1);
+assert.strictEqual(rDup.status, "error");
+assert.strictEqual(rDup.code, "replay_detected");
+assert.strictEqual(h2.sentEmails.length, 0);
+assert.strictEqual(h2.stats().lockHeld, false);
+assert.strictEqual(h2.stats().lockReleaseCalls, 1);
+
+// 3. Expired nonce cleanup before checking & inserting new nonce
+const seedExpired = {
+  "ExpiredNonceOld_0001": cfg.nowSec - 50,
+  "ExpiredNonceEdge_002": cfg.nowSec - 1,
+  "StillActiveNonce_003": cfg.nowSec + 200
+};
+const h3 = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: JSON.stringify(seedExpired) });
+const rClean = h3.callPost(cfg.payload2);
+assert.strictEqual(rClean.status, "success");
+assert.strictEqual(h3.sentEmails.length, 1);
+const savedAfterPrune = JSON.parse(h3.store.PRISM_USED_NONCES);
+assert.strictEqual(savedAfterPrune["ExpiredNonceOld_0001"], undefined);
+assert.strictEqual(savedAfterPrune["ExpiredNonceEdge_002"], undefined);
+assert.strictEqual(savedAfterPrune["StillActiveNonce_003"], cfg.nowSec + 200);
+assert.ok(savedAfterPrune[cfg.payload2.nonce] >= cfg.nowSec + 360);
+
+// 4. Concurrent duplicate race inside LockService + lock timeout ("busy")
+// Simulate Worker A committing nonce right before Worker B enters critical section after waitLock
+const hConcurrent = makeHarness(
+  { PRISM_EMAIL_SECRET: cfg.secret },
+  {
+    onLockAcquired(st) {
+      if (!st.PRISM_USED_NONCES) {
+        const winner = {};
+        winner[cfg.payload1.nonce] = cfg.nowSec + 360;
+        st.PRISM_USED_NONCES = JSON.stringify(winner);
+      }
+    }
+  }
+);
+const rConcDup = hConcurrent.callPost(cfg.payload1);
+assert.strictEqual(rConcDup.status, "error");
+assert.strictEqual(rConcDup.code, "replay_detected");
+assert.strictEqual(hConcurrent.sentEmails.length, 0);
+
+const hLockFail = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret }, { failLock: true });
+const rBusy = hLockFail.callPost(cfg.payload1);
+assert.strictEqual(rBusy.status, "error");
+assert.strictEqual(rBusy.code, "busy");
+assert.strictEqual(hLockFail.sentEmails.length, 0);
+assert.strictEqual(hLockFail.stats().lockReleaseCalls, 0);
+
+// 5. Persistent storage failures fail closed without sending email (write throw, read throw, corrupted JSON)
+const hFailSet = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret }, { failOnSet: true });
+const rFailSet = hFailSet.callPost(cfg.payload1);
+assert.strictEqual(rFailSet.status, "error");
+assert.strictEqual(rFailSet.code, "replay_store_error");
+assert.strictEqual(hFailSet.sentEmails.length, 0);
+assert.strictEqual(hFailSet.stats().lockHeld, false);
+
+const hFailGet = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret }, { failOnGet: true });
+const rFailGet = hFailGet.callPost(cfg.payload1);
+assert.strictEqual(rFailGet.status, "error");
+assert.strictEqual(rFailGet.code, "replay_store_error");
+assert.strictEqual(hFailGet.sentEmails.length, 0);
+assert.strictEqual(hFailGet.stats().lockHeld, false);
+
+const hCorrupt = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: "{corrupt-json" });
+const rCorrupt = hCorrupt.callPost(cfg.payload1);
+assert.strictEqual(rCorrupt.status, "error");
+assert.strictEqual(rCorrupt.code, "replay_store_error");
+assert.strictEqual(hCorrupt.sentEmails.length, 0);
+
+// 6. Storage-size limit handling (fail closed before approaching Apps Script 9 KB cap)
+const bigActiveStore = {};
+for (let i = 0; i < 235; i++) {
+  bigActiveStore["ActiveNonceFill_" + String(i).padStart(4, "0")] = cfg.nowSec + 300;
+}
+const rawBig = JSON.stringify(bigActiveStore);
+assert.ok(rawBig.length > 7950 && rawBig.length <= 8000, "unexpected seed size: " + rawBig.length);
+const hFull = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: rawBig });
+const rFull = hFull.callPost(cfg.payloadOverflow);
+assert.strictEqual(rFull.status, "error");
+assert.strictEqual(rFull.code, "replay_store_full");
+assert.strictEqual(hFull.sentEmails.length, 0);
+assert.strictEqual(hFull.store.PRISM_USED_NONCES, rawBig);
+
+// 7. Existing HMAC & timestamp validation reject tampered/expired payloads before lock or MailApp
+const hSec = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret });
+const rTampered = hSec.callPost(cfg.payloadTampered);
+assert.strictEqual(rTampered.status, "error");
+assert.strictEqual(rTampered.code, "unauthorized");
+assert.strictEqual(hSec.sentEmails.length, 0);
+assert.strictEqual(hSec.stats().lockWaitCalls, 0);
+
+const rExpiredTs = hSec.callPost(cfg.payloadExpiredTs);
+assert.strictEqual(rExpiredTs.status, "error");
+assert.strictEqual(rExpiredTs.code, "expired_timestamp");
+assert.strictEqual(hSec.sentEmails.length, 0);
+assert.strictEqual(hSec.stats().lockWaitCalls, 0);
+
+console.log("CODE_GS_REPLAY_TESTS_OK");
+"""
+
+        driver_input = _json.dumps(
+            {
+                "codePath": str(code_gs_path),
+                "secret": secret,
+                "nowSec": now_sec,
+                "payload1": payload_1,
+                "payload2": payload_2,
+                "payloadTampered": payload_tampered,
+                "payloadExpiredTs": payload_expired_ts,
+                "payloadOverflow": payload_overflow,
+            }
+        )
+        proc = subprocess.run(
+            ["node", "-e", node_driver],
+            input=driver_input,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Code.gs harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertIn("CODE_GS_REPLAY_TESTS_OK", proc.stdout)
 
 
 if __name__ == "__main__":
