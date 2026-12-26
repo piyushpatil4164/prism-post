@@ -20,6 +20,8 @@ var MAX_BODY_CHARS = 4000;
 var MAX_RECIPIENT_CHARS = 254;
 var TIMESTAMP_SKEW_SECONDS = 300; // 5-minute replay window
 var NONCE_TTL_SECONDS = 360;      // exceeds TIMESTAMP_SKEW_SECONDS to prevent replay
+var NONCE_STORE_PROPERTY = "PRISM_USED_NONCES";
+var MAX_NONCE_STORE_BYTES = 8000; // stays safely under Apps Script 9 KB per-property limit
 var ALLOWED_EMAIL_TYPES = {
   verify_email: true,
   resend_verification: true,
@@ -79,7 +81,8 @@ function isValidSingleRecipient(email) {
 }
 
 function doPost(e) {
-  var secret = PropertiesService.getScriptProperties().getProperty("PRISM_EMAIL_SECRET");
+  var props = PropertiesService.getScriptProperties();
+  var secret = props.getProperty("PRISM_EMAIL_SECRET");
   if (!secret) {
     return jsonError("server_not_configured", "Relay secret is not configured.");
   }
@@ -161,12 +164,41 @@ function doPost(e) {
   }
 
   try {
-    var cache = CacheService.getScriptCache();
-    var cacheKey = "nonce:" + nonce;
-    if (cache.get(cacheKey) !== null) {
+    var storeNowSec = Math.floor(Date.now() / 1000);
+    var rawStore = props.getProperty(NONCE_STORE_PROPERTY);
+    var storedNonces = {};
+    if (rawStore !== null && rawStore !== "") {
+      var parsedStore = JSON.parse(rawStore);
+      if (!parsedStore || typeof parsedStore !== "object" || Array.isArray(parsedStore)) {
+        return jsonError("replay_store_error", "Replay protection store invalid.");
+      }
+      storedNonces = parsedStore;
+    }
+
+    // Prune expired nonces before checking and inserting
+    var activeNonces = {};
+    var storedKeys = Object.keys(storedNonces);
+    for (var k = 0; k < storedKeys.length; k++) {
+      var existingNonce = storedKeys[k];
+      var exp = Number(storedNonces[existingNonce]);
+      if (isFinite(exp) && exp > storeNowSec) {
+        activeNonces[existingNonce] = exp;
+      }
+    }
+
+    if (Object.prototype.hasOwnProperty.call(activeNonces, nonce)) {
       return jsonError("replay_detected", "Duplicate request nonce rejected.");
     }
-    cache.put(cacheKey, "1", NONCE_TTL_SECONDS);
+
+    activeNonces[nonce] = Math.max(storeNowSec, timestamp) + NONCE_TTL_SECONDS;
+    var serializedStore = JSON.stringify(activeNonces);
+    if (serializedStore.length > MAX_NONCE_STORE_BYTES) {
+      return jsonError("replay_store_full", "Replay protection storage capacity exceeded.");
+    }
+
+    props.setProperty(NONCE_STORE_PROPERTY, serializedStore);
+  } catch (storeErr) {
+    return jsonError("replay_store_error", "Replay protection storage failed.");
   } finally {
     lock.releaseLock();
   }

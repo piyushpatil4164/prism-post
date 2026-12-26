@@ -2884,6 +2884,10 @@ class PrismPostEndToEndTests(unittest.TestCase):
                         return httpx.Response(200, json={"status": "error", "code": "unauthorized"})
                     if mode == "replay_detected":
                         return httpx.Response(200, json={"status": "error", "code": "replay_detected"})
+                    if mode == "replay_store_error":
+                        return httpx.Response(200, json={"status": "error", "code": "replay_store_error"})
+                    if mode == "replay_store_full":
+                        return httpx.Response(200, json={"status": "error", "code": "replay_store_full"})
                     if mode == "quota_exceeded":
                         return httpx.Response(200, json={"status": "error", "code": "quota_exceeded"})
                     if mode == "bad_nonce_echo":
@@ -3031,6 +3035,8 @@ class PrismPostEndToEndTests(unittest.TestCase):
                 for fail_mode in (
                     "unauthorized",
                     "replay_detected",
+                    "replay_store_error",
+                    "replay_store_full",
                     "quota_exceeded",
                     "timeout",
                     "http_500",
@@ -3135,6 +3141,306 @@ class PrismPostEndToEndTests(unittest.TestCase):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = val
+
+    def test_23_apps_script_code_gs_replay_protection_and_storage(self):
+        import json as _json
+        import subprocess
+        import time as _time
+
+        from app.utils import build_apps_script_email_payload
+
+        code_gs_path = Path(__file__).resolve().parent.parent / "docs" / "google_apps_script" / "Code.gs"
+        code_gs_source = code_gs_path.read_text(encoding="utf-8")
+        # Confirm ephemeral CacheService is completely removed
+        self.assertNotIn("CacheService", code_gs_source)
+
+        secret = "prism-codegs-secret-9876543210-abcdef"
+        now_sec = int(_time.time())
+
+        payload_1 = build_apps_script_email_payload(
+            to_email="reporter1@example.com",
+            subject="Verify your Prism Post email",
+            body="Open link: https://prism-post-web-production.up.railway.app/?verify_token=tok1",
+            email_type="verify_email",
+            secret=secret,
+            timestamp=now_sec,
+            nonce="NonceFirstAccept_0001",
+        )
+        payload_2 = build_apps_script_email_payload(
+            to_email="reporter2@example.com",
+            subject="Prism Post Password Reset",
+            body="Open link: https://prism-post-web-production.up.railway.app/?reset_token=tok2",
+            email_type="password_reset",
+            secret=secret,
+            timestamp=now_sec,
+            nonce="NonceSecondAccept_002",
+        )
+        payload_tampered = dict(payload_1, body="Tampered body!")
+        payload_expired_ts = build_apps_script_email_payload(
+            to_email="reporter1@example.com",
+            subject="Verify your Prism Post email",
+            body="Old timestamp body",
+            email_type="verify_email",
+            secret=secret,
+            timestamp=now_sec - 400,
+            nonce="NonceExpiredTs_00003",
+        )
+        payload_overflow = build_apps_script_email_payload(
+            to_email="reporter3@example.com",
+            subject="Verify your Prism Post email",
+            body="Quota limit test body",
+            email_type="verify_email",
+            secret=secret,
+            timestamp=now_sec,
+            nonce="NonceStorageLimit_004",
+        )
+
+        # Execute the real Code.gs inside Node.js V8 with mocked Apps Script Services
+        node_driver = r"""
+const fs = require("fs");
+const vm = require("vm");
+const crypto = require("crypto");
+const assert = require("assert");
+
+const cfg = JSON.parse(fs.readFileSync(0, "utf8"));
+const codeSource = fs.readFileSync(cfg.codePath, "utf8");
+
+function makeHarness(initialProps = {}, options = {}) {
+  const store = Object.assign({}, initialProps);
+  const sentEmails = [];
+  let lockHeld = false;
+  let lockWaitCalls = 0;
+  let lockReleaseCalls = 0;
+  let quotaRemaining = options.quotaRemaining ?? 100;
+
+  function toSignedBytes(buf) {
+    return Array.from(buf, (b) => (b > 127 ? b - 256 : b));
+  }
+
+  const sandbox = {
+    Math, Number, String, Boolean, Object, Array, JSON, Date, RegExp, Error, isFinite,
+    PropertiesService: {
+      getScriptProperties() {
+        return {
+          getProperty(k) {
+            if (options.failOnGet && k === "PRISM_USED_NONCES") {
+              throw new Error("Simulated PropertiesService read failure");
+            }
+            return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null;
+          },
+          setProperty(k, v) {
+            if (options.failOnSet && k === "PRISM_USED_NONCES") {
+              throw new Error("Simulated PropertiesService write failure");
+            }
+            store[k] = String(v);
+          }
+        };
+      }
+    },
+    LockService: {
+      getScriptLock() {
+        return {
+          waitLock(ms) {
+            lockWaitCalls += 1;
+            if (options.failLock) {
+              throw new Error("Could not obtain lock after " + ms + "ms");
+            }
+            assert.strictEqual(lockHeld, false, "Concurrent critical section overlap detected");
+            lockHeld = true;
+            if (typeof options.onLockAcquired === "function") {
+              options.onLockAcquired(store);
+            }
+          },
+          releaseLock() {
+            lockReleaseCalls += 1;
+            lockHeld = false;
+          }
+        };
+      }
+    },
+    ContentService: {
+      MimeType: { JSON: "application/json" },
+      createTextOutput(txt) {
+        return {
+          _txt: txt,
+          _mime: null,
+          setMimeType(m) { this._mime = m; return this; },
+          getContent() { return this._txt; }
+        };
+      }
+    },
+    Utilities: {
+      Charset: { UTF_8: "UTF-8" },
+      DigestAlgorithm: { SHA_256: "SHA_256" },
+      computeDigest(alg, val) {
+        assert.strictEqual(alg, "SHA_256");
+        return toSignedBytes(crypto.createHash("sha256").update(String(val), "utf8").digest());
+      },
+      computeHmacSha256Signature(val, key) {
+        return toSignedBytes(crypto.createHmac("sha256", String(key)).update(String(val), "utf8").digest());
+      }
+    },
+    MailApp: {
+      getRemainingDailyQuota() { return quotaRemaining; },
+      sendEmail(msg) {
+        quotaRemaining = Math.max(0, quotaRemaining - 1);
+        sentEmails.push(msg);
+      }
+    }
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(codeSource, sandbox, { filename: "Code.gs" });
+
+  function callPost(payloadObj) {
+    const res = sandbox.doPost({ postData: { contents: JSON.stringify(payloadObj) } });
+    return JSON.parse(res.getContent());
+  }
+
+  return {
+    store,
+    sentEmails,
+    callPost,
+    stats: () => ({ lockHeld, lockWaitCalls, lockReleaseCalls, quotaRemaining })
+  };
+}
+
+// 1. First-time nonce acceptance + HMAC verification
+const h1 = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret });
+const r1 = h1.callPost(cfg.payload1);
+assert.strictEqual(r1.status, "success");
+assert.strictEqual(r1.nonce, cfg.payload1.nonce);
+assert.strictEqual(h1.sentEmails.length, 1);
+const saved1 = JSON.parse(h1.store.PRISM_USED_NONCES);
+assert.ok(saved1[cfg.payload1.nonce] >= cfg.nowSec + 360);
+assert.strictEqual(h1.stats().lockHeld, false);
+assert.strictEqual(h1.stats().lockWaitCalls, 1);
+assert.strictEqual(h1.stats().lockReleaseCalls, 1);
+
+// 2. Duplicate nonce rejection (persisted across fresh VM / cold restart via PropertiesService)
+const h2 = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: h1.store.PRISM_USED_NONCES });
+const rDup = h2.callPost(cfg.payload1);
+assert.strictEqual(rDup.status, "error");
+assert.strictEqual(rDup.code, "replay_detected");
+assert.strictEqual(h2.sentEmails.length, 0);
+assert.strictEqual(h2.stats().lockHeld, false);
+assert.strictEqual(h2.stats().lockReleaseCalls, 1);
+
+// 3. Expired nonce cleanup before checking & inserting new nonce
+const seedExpired = {
+  "ExpiredNonceOld_0001": cfg.nowSec - 50,
+  "ExpiredNonceEdge_002": cfg.nowSec - 1,
+  "StillActiveNonce_003": cfg.nowSec + 200
+};
+const h3 = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: JSON.stringify(seedExpired) });
+const rClean = h3.callPost(cfg.payload2);
+assert.strictEqual(rClean.status, "success");
+assert.strictEqual(h3.sentEmails.length, 1);
+const savedAfterPrune = JSON.parse(h3.store.PRISM_USED_NONCES);
+assert.strictEqual(savedAfterPrune["ExpiredNonceOld_0001"], undefined);
+assert.strictEqual(savedAfterPrune["ExpiredNonceEdge_002"], undefined);
+assert.strictEqual(savedAfterPrune["StillActiveNonce_003"], cfg.nowSec + 200);
+assert.ok(savedAfterPrune[cfg.payload2.nonce] >= cfg.nowSec + 360);
+
+// 4. Concurrent duplicate race inside LockService + lock timeout ("busy")
+// Simulate Worker A committing nonce right before Worker B enters critical section after waitLock
+const hConcurrent = makeHarness(
+  { PRISM_EMAIL_SECRET: cfg.secret },
+  {
+    onLockAcquired(st) {
+      if (!st.PRISM_USED_NONCES) {
+        const winner = {};
+        winner[cfg.payload1.nonce] = cfg.nowSec + 360;
+        st.PRISM_USED_NONCES = JSON.stringify(winner);
+      }
+    }
+  }
+);
+const rConcDup = hConcurrent.callPost(cfg.payload1);
+assert.strictEqual(rConcDup.status, "error");
+assert.strictEqual(rConcDup.code, "replay_detected");
+assert.strictEqual(hConcurrent.sentEmails.length, 0);
+
+const hLockFail = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret }, { failLock: true });
+const rBusy = hLockFail.callPost(cfg.payload1);
+assert.strictEqual(rBusy.status, "error");
+assert.strictEqual(rBusy.code, "busy");
+assert.strictEqual(hLockFail.sentEmails.length, 0);
+assert.strictEqual(hLockFail.stats().lockReleaseCalls, 0);
+
+// 5. Persistent storage failures fail closed without sending email (write throw, read throw, corrupted JSON)
+const hFailSet = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret }, { failOnSet: true });
+const rFailSet = hFailSet.callPost(cfg.payload1);
+assert.strictEqual(rFailSet.status, "error");
+assert.strictEqual(rFailSet.code, "replay_store_error");
+assert.strictEqual(hFailSet.sentEmails.length, 0);
+assert.strictEqual(hFailSet.stats().lockHeld, false);
+
+const hFailGet = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret }, { failOnGet: true });
+const rFailGet = hFailGet.callPost(cfg.payload1);
+assert.strictEqual(rFailGet.status, "error");
+assert.strictEqual(rFailGet.code, "replay_store_error");
+assert.strictEqual(hFailGet.sentEmails.length, 0);
+assert.strictEqual(hFailGet.stats().lockHeld, false);
+
+const hCorrupt = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: "{corrupt-json" });
+const rCorrupt = hCorrupt.callPost(cfg.payload1);
+assert.strictEqual(rCorrupt.status, "error");
+assert.strictEqual(rCorrupt.code, "replay_store_error");
+assert.strictEqual(hCorrupt.sentEmails.length, 0);
+
+// 6. Storage-size limit handling (fail closed before approaching Apps Script 9 KB cap)
+const bigActiveStore = {};
+for (let i = 0; i < 235; i++) {
+  bigActiveStore["ActiveNonceFill_" + String(i).padStart(4, "0")] = cfg.nowSec + 300;
+}
+const rawBig = JSON.stringify(bigActiveStore);
+assert.ok(rawBig.length > 7950 && rawBig.length <= 8000, "unexpected seed size: " + rawBig.length);
+const hFull = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret, PRISM_USED_NONCES: rawBig });
+const rFull = hFull.callPost(cfg.payloadOverflow);
+assert.strictEqual(rFull.status, "error");
+assert.strictEqual(rFull.code, "replay_store_full");
+assert.strictEqual(hFull.sentEmails.length, 0);
+assert.strictEqual(hFull.store.PRISM_USED_NONCES, rawBig);
+
+// 7. Existing HMAC & timestamp validation reject tampered/expired payloads before lock or MailApp
+const hSec = makeHarness({ PRISM_EMAIL_SECRET: cfg.secret });
+const rTampered = hSec.callPost(cfg.payloadTampered);
+assert.strictEqual(rTampered.status, "error");
+assert.strictEqual(rTampered.code, "unauthorized");
+assert.strictEqual(hSec.sentEmails.length, 0);
+assert.strictEqual(hSec.stats().lockWaitCalls, 0);
+
+const rExpiredTs = hSec.callPost(cfg.payloadExpiredTs);
+assert.strictEqual(rExpiredTs.status, "error");
+assert.strictEqual(rExpiredTs.code, "expired_timestamp");
+assert.strictEqual(hSec.sentEmails.length, 0);
+assert.strictEqual(hSec.stats().lockWaitCalls, 0);
+
+console.log("CODE_GS_REPLAY_TESTS_OK");
+"""
+
+        driver_input = _json.dumps(
+            {
+                "codePath": str(code_gs_path),
+                "secret": secret,
+                "nowSec": now_sec,
+                "payload1": payload_1,
+                "payload2": payload_2,
+                "payloadTampered": payload_tampered,
+                "payloadExpiredTs": payload_expired_ts,
+                "payloadOverflow": payload_overflow,
+            }
+        )
+        proc = subprocess.run(
+            ["node", "-e", node_driver],
+            input=driver_input,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Code.gs harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
+        self.assertIn("CODE_GS_REPLAY_TESTS_OK", proc.stdout)
 
 
 if __name__ == "__main__":
