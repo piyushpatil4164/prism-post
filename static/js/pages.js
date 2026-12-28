@@ -15,6 +15,7 @@ import {
   openShareCardModal,
   renderPostCard,
   showToast,
+  verificationBadgeHtml,
 } from "./components.js";
 
 export function bindPostInteractions(container, state, reloadFn) {
@@ -225,36 +226,49 @@ export async function renderHomePage(container, state, refreshShell) {
     { id: "trending", label: "Trending" },
   ];
   const activeFeed = state.homeFeed || "for_you";
-  const activeLoc = state.locations.find((l) => l.id === state.selectedLocationId);
 
   container.innerHTML = `
-    <div class="hero-banner">
-      <div>
-        <h1>The World Through Your Lens.</h1>
-        <p>Community-driven real-world updates &middot; Priority coverage across <strong>Mumbai &amp; Palghar District</strong></p>
+    <div class="home-feed-header">
+      <div class="home-feed-header-left">
+        <h1 class="home-feed-title">Community Feed</h1>
+        <label class="home-loc-switcher" title="Switch active coverage area">
+          <span>Area:</span>
+          <select id="home-location-select" class="home-loc-select" aria-label="Active coverage area">
+            ${state.locations.map((l) => `<option value="${esc(l.id)}" ${l.id === state.selectedLocationId ? "selected" : ""}>${esc(l.name)}</option>`).join("")}
+          </select>
+        </label>
+        <a href="#locations" class="text-xs" style="color:var(--brand-blue);font-weight:600;">My Areas</a>
       </div>
-      <button class="btn" style="background:#fff;color:#0f172a;font-weight:700;" id="home-create-cta">+ Share an Update</button>
+      <button class="btn btn-primary btn-sm" id="home-create-cta">+ Share an Update</button>
     </div>
 
-    <div class="tab-bar" id="home-feed-tabs">
+    <div class="tab-bar" id="home-feed-tabs" style="margin-bottom:0.65rem;">
       ${feeds.map((f) => `<button class="tab-btn ${activeFeed === f.id ? "active" : ""}" data-feed="${f.id}">${f.label}</button>`).join("")}
     </div>
 
-    <div class="flex-between mb-3 flex-wrap">
-      <div class="chip-cloud">
-        <span class="chip ${!state.homeCategoryId ? "active" : ""}" data-home-cat="">All Topics</span>
-        ${state.categories.slice(0, 6).map((c) => `
-          <span class="chip ${state.homeCategoryId === c.id ? "active" : ""}" data-home-cat="${esc(c.id)}">${esc(c.name)}</span>
-        `).join("")}
-      </div>
-      <span class="text-xs text-muted">Area: <strong>${esc(activeLoc ? activeLoc.name : "Mumbai")}</strong></span>
+    <div class="chip-cloud home-topics-row mb-3">
+      <span class="chip ${!state.homeCategoryId ? "active" : ""}" data-home-cat="">All Topics</span>
+      ${state.categories.slice(0, 6).map((c) => `
+        <span class="chip ${state.homeCategoryId === c.id ? "active" : ""}" data-home-cat="${esc(c.id)}">${esc(c.name)}</span>
+      `).join("")}
     </div>
 
     <div id="home-feed-list"><div class="card text-sm text-muted">Loading community updates...</div></div>
     <div id="home-load-more" class="mt-3 text-center"></div>
   `;
 
-  container.querySelector("#home-create-cta").onclick = () => openCreatePostModal(state, () => renderHomePage(container, state, refreshShell));
+  container.querySelector("#home-create-cta").onclick = () => openCreatePostModal(state, () => refreshShell());
+  const homeLocSelect = container.querySelector("#home-location-select");
+  if (homeLocSelect) {
+    homeLocSelect.onchange = async (ev) => {
+      state.selectedLocationId = ev.target.value;
+      localStorage.setItem("prism_location_id", state.selectedLocationId);
+      if (state.user) {
+        apiFetch("/api/preferences", { method: "PUT", body: { selected_location_id: state.selectedLocationId } }).catch(() => {});
+      }
+      await refreshShell();
+    };
+  }
   container.querySelectorAll("[data-feed]").forEach((btn) => {
     btn.onclick = () => {
       state.homeFeed = btn.dataset.feed;
@@ -307,10 +321,23 @@ export async function renderHomePage(container, state, refreshShell) {
   await loadPage(false);
 }
 
-export async function renderExplorePage(container, state) {
-  container.innerHTML = `<div class="card text-sm text-muted">Loading Explore &amp; Trending...</div>`;
+export async function renderExplorePage(container, state, options = {}) {
+  container.innerHTML = `<div class="card text-sm text-muted">Loading Explore &amp; Live Pulse...</div>`;
   try {
-    const data = await apiFetch(`/api/explore?location_id=${encodeURIComponent(state.selectedLocationId)}`);
+    if (options.initialTab) {
+      state.exploreTab = options.initialTab;
+    }
+    const activeMode = state.exploreTab || "trending";
+    const locQuery = encodeURIComponent(state.selectedLocationId);
+    const [exploreRes, pulseRes] = await Promise.allSettled([
+      apiFetch(`/api/explore?location_id=${locQuery}`),
+      apiFetch(`/api/pulse?location_id=${locQuery}`),
+    ]);
+    const data = exploreRes.status === "fulfilled" ? exploreRes.value : null;
+    const pulse = pulseRes.status === "fulfilled" ? pulseRes.value : null;
+    if (!data && !pulse) {
+      throw exploreRes.reason || pulseRes.reason || new Error("Unable to load Explore.");
+    }
 
     const spotlightSection = (title, posts) => `
       <div class="card mb-3">
@@ -319,7 +346,7 @@ export async function renderExplorePage(container, state) {
           <div class="rail-trend-item" data-open-post="${esc(p.id)}">
             <div class="flex-between">
               <strong class="text-sm">${esc(p.caption)}</strong>
-              <span class="badge badge-${esc(p.verification_status)}">${esc(p.verification_status.replace("_", " "))}</span>
+              ${verificationBadgeHtml(p.verification_status)}
             </div>
             <span class="text-xs text-muted">${esc(p.location.label)} &middot; ${p.likes_count} likes &middot; ${p.comments_count} comments</span>
           </div>
@@ -327,76 +354,219 @@ export async function renderExplorePage(container, state) {
       </div>
     `;
 
-    container.innerHTML = `
-      <div class="card mb-3">
-        <h2 style="margin:0 0 0.25rem;font-size:1.2rem;">Explore &amp; Trending</h2>
-        <p class="text-sm text-muted" style="margin:0;">Real-time trending stories, videos, photos, hashtags, and local spotlights calculated strictly from genuine community activity.</p>
-      </div>
-
-      <div class="grid-2 mb-3">
-        <div class="card">
-          <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Trending Hashtags</h3>
-          <div class="chip-cloud">
-            ${data.trending_hashtags.length ? data.trending_hashtags.map((h) => `
-              <span class="chip" data-tag-jump="${esc(h.tag)}">#${esc(h.tag)} <small class="text-muted">(${h.posts_count})</small></span>
-            `).join("") : `<span class="text-xs text-muted">No hashtags yet.</span>`}
+    const pulseCol = (title, items) => `
+      <div class="card">
+        <h3 style="margin:0 0 0.65rem;font-size:1rem;">${esc(title)}</h3>
+        ${items.length ? items.map((p) => `
+          <div class="rail-trend-item" data-open-post="${esc(p.id)}">
+            <div class="flex-between gap-2">
+              <span class="text-xs text-muted">${esc(p.location.label)} &middot; ${timeAgo(p.created_at)}</span>
+              ${verificationBadgeHtml(p.verification_status)}
+            </div>
+            <strong class="text-sm">${esc(p.caption)}</strong>
           </div>
-        </div>
-        <div class="card">
-          <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Trending Locations</h3>
-          <div class="chip-cloud">
-            ${data.trending_locations.map((l) => `
-              <span class="chip" data-loc-jump="${esc(l.id)}">${esc(l.name)} <small class="text-muted">(${l.posts_count})</small></span>
-            `).join("")}
-          </div>
-        </div>
+        `).join("") : `<p class="text-xs text-muted">No reports in this pulse yet.</p>`}
       </div>
-
-      <div class="grid-2 mb-3">
-        ${spotlightSection("Trending in Mumbai", data.spotlights.mumbai)}
-        ${spotlightSection("Trending in Palghar District", data.spotlights.palghar)}
-        ${spotlightSection("Trending in Vasai-Virar", data.spotlights.vasai_virar)}
-        ${spotlightSection("Trending Near You", data.spotlights.nearby)}
-      </div>
-
-      <div class="tab-bar" id="explore-tabs">
-        <button class="tab-btn active" data-etab="trending">Trending Posts</button>
-        <button class="tab-btn" data-etab="photos">Popular Photos</button>
-        <button class="tab-btn" data-etab="videos">Popular Videos</button>
-        <button class="tab-btn" data-etab="recent">Recently Published</button>
-      </div>
-      <div id="explore-feed"></div>
     `;
 
-    const feedEl = container.querySelector("#explore-feed");
-    const renderTab = (key) => {
-      const list = key === "photos" ? data.popular_photos : key === "videos" ? data.popular_videos : key === "recent" ? data.recent_posts : data.trending_posts;
-      feedEl.innerHTML = list.length ? list.map((p) => renderPostCard(p, state)).join("") : `<div class="card text-sm text-muted">No matching posts yet.</div>`;
-      bindPostInteractions(feedEl, state, () => renderExplorePage(container, state));
-    };
-    renderTab("trending");
+    container.innerHTML = `
+      <div class="card mb-3 flex-between flex-wrap">
+        <div>
+          <h2 style="margin:0 0 0.2rem;font-size:1.2rem;">Explore &amp; Live Pulse</h2>
+          <p class="text-sm text-muted" style="margin:0;">Real-time trending stories, media, regional spotlights, and live community pulse across Mumbai, Palghar &amp; beyond.</p>
+        </div>
+        <div class="flex gap-2 flex-wrap">
+          <a href="#stories" class="btn btn-outline btn-xs">Live Stories</a>
+          <a href="#map" class="btn btn-primary btn-xs">Open Prism Map</a>
+        </div>
+      </div>
 
-    container.querySelectorAll("[data-etab]").forEach((b) => {
-      b.onclick = () => {
-        container.querySelectorAll("[data-etab]").forEach((x) => x.classList.toggle("active", x === b));
-        renderTab(b.dataset.etab);
+      <div class="tab-bar" id="explore-mode-tabs">
+        <button class="tab-btn ${activeMode === "trending" ? "active" : ""}" data-emode="trending">Explore &amp; Trending</button>
+        <button class="tab-btn ${activeMode === "pulse" ? "active" : ""}" data-emode="pulse">Prism Pulse (Live)</button>
+      </div>
+
+      <div id="explore-mode-body"></div>
+    `;
+
+    const modeBody = container.querySelector("#explore-mode-body");
+
+    const bindExploreCommon = () => {
+      modeBody.querySelectorAll("[data-tag-jump]").forEach((el) => {
+        el.onclick = () => {
+          state.searchFilters.hashtag = el.dataset.tagJump;
+          window.location.hash = "#search";
+        };
+      });
+      modeBody.querySelectorAll("[data-cat-jump]").forEach((el) => {
+        el.onclick = () => {
+          state.searchFilters.category_id = el.dataset.catJump;
+          window.location.hash = "#search";
+        };
+      });
+      modeBody.querySelectorAll("[data-loc-jump]").forEach((el) => {
+        el.onclick = () => {
+          state.selectedLocationId = el.dataset.locJump;
+          window.location.hash = "#nearby";
+        };
+      });
+      modeBody.querySelectorAll("[data-open-post]").forEach((el) => {
+        el.onclick = () => openCommentsModal(el.dataset.openPost, state, () => renderExplorePage(container, state));
+      });
+    };
+
+    const renderMode = (mode) => {
+      state.exploreTab = mode;
+      container.querySelectorAll("[data-emode]").forEach((b) => b.classList.toggle("active", b.dataset.emode === mode));
+
+      if (mode === "pulse" && pulse) {
+        modeBody.innerHTML = `
+          ${(pulse.followed_updates || []).length ? `
+            <div class="card mb-3">
+              <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Updates from Followed Locations</h3><a href="#locations" class="text-xs" style="color:var(--brand-blue)">Manage areas</a></div>
+              <div class="grid-2">
+                ${pulse.followed_updates.map((p) => `
+                  <div class="rail-trend-item" data-open-post="${esc(p.id)}">
+                    <div class="flex-between gap-2">
+                      <span class="text-xs text-muted">${esc(p.location.label)} &middot; ${timeAgo(p.created_at)}</span>
+                      ${verificationBadgeHtml(p.verification_status)}
+                    </div>
+                    <strong class="text-sm">${esc(p.caption)}</strong>
+                  </div>
+                `).join("")}
+              </div>
+            </div>
+          ` : ""}
+
+          <div class="grid-2 mb-3">
+            ${pulseCol("Mumbai Pulse", pulse.mumbai_pulse || [])}
+            ${pulseCol("Palghar District Pulse", pulse.palghar_pulse || [])}
+            ${pulseCol("Nearby Pulse", pulse.nearby_pulse || [])}
+            ${pulseCol("Global Pulse", pulse.global_pulse || [])}
+          </div>
+
+          <div class="grid-2 mb-3">
+            <div class="card">
+              <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Developing Live Stories</h3><a href="#stories" class="text-xs" style="color:var(--brand-blue)">View all</a></div>
+              ${(pulse.developing_stories || []).map((s) => `
+                <div class="rail-trend-item" data-hash-nav="#stories/${esc(s.id)}">
+                  <strong class="text-sm">${esc(s.title)}</strong>
+                  <span class="text-xs text-muted">${esc(s.location_name)} &middot; ${s.updates_count} updates &middot; ${timeAgo(s.updated_at)}</span>
+                </div>
+              `).join("") || `<span class="text-xs text-muted">None yet.</span>`}
+            </div>
+
+            <div class="card">
+              <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Important Civic Issues</h3><a href="#civic" class="text-xs" style="color:var(--brand-blue)">Open Civic Watch</a></div>
+              ${(pulse.civic_issues || []).map((ci) => `
+                <div class="rail-trend-item" data-hash-nav="#civic/${esc(ci.id)}">
+                  <strong class="text-sm">${esc(ci.title)}</strong>
+                  <span class="text-xs text-muted">${esc(ci.location_name)} &middot; ${esc(ci.status.replace("_", " "))} &middot; ${ci.support_count} supporters</span>
+                </div>
+              `).join("") || `<span class="text-xs text-muted">None open.</span>`}
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Upcoming Events</h3><a href="#events" class="text-xs" style="color:var(--brand-blue)">Calendar</a></div>
+              ${(pulse.upcoming_events || []).map((e) => `
+                <div class="rail-trend-item" data-hash-nav="#events">
+                  <strong class="text-sm">${esc(e.title)}</strong>
+                  <span class="text-xs text-muted">${esc(e.location_name)} &middot; ${new Date(e.starts_at).toLocaleString()}</span>
+                </div>
+              `).join("") || `<span class="text-xs text-muted">No upcoming events.</span>`}
+            </div>
+
+            <div class="card">
+              <h3 style="margin:0 0 0.65rem;font-size:1rem;">Trending Topics &amp; Locations</h3>
+              <div class="chip-cloud mb-2">
+                ${(pulse.trending_topics || []).map((t) => `<span class="chip" data-tag-jump="${esc(t.tag)}">#${esc(t.tag)} (${t.posts_count})</span>`).join("") || `<span class="text-xs text-muted">No topics yet.</span>`}
+              </div>
+              <div class="chip-cloud">
+                ${(pulse.trending_locations || []).map((l) => `<span class="chip" data-loc-jump="${esc(l.id)}">${esc(l.name)} (${l.posts_count})</span>`).join("")}
+              </div>
+            </div>
+          </div>
+        `;
+        bindExploreCommon();
+        return;
+      }
+
+      if (!data) {
+        modeBody.innerHTML = `<div class="card text-sm text-muted">Explore data is currently unavailable.</div>`;
+        return;
+      }
+
+      modeBody.innerHTML = `
+        <div class="grid-2 mb-3">
+          <div class="card">
+            <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Trending Hashtags</h3>
+            <div class="chip-cloud">
+              ${data.trending_hashtags.length ? data.trending_hashtags.map((h) => `
+                <span class="chip" data-tag-jump="${esc(h.tag)}">#${esc(h.tag)} <small class="text-muted">(${h.posts_count})</small></span>
+              `).join("") : `<span class="text-xs text-muted">No hashtags yet.</span>`}
+            </div>
+          </div>
+          <div class="card">
+            <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Trending Locations</h3>
+            <div class="chip-cloud">
+              ${data.trending_locations.map((l) => `
+                <span class="chip" data-loc-jump="${esc(l.id)}">${esc(l.name)} <small class="text-muted">(${l.posts_count})</small></span>
+              `).join("")}
+            </div>
+          </div>
+        </div>
+
+        ${(data.trending_categories || []).length ? `
+          <div class="card mb-3">
+            <h3 style="margin:0 0 0.65rem;font-size:0.98rem;">Active Categories</h3>
+            <div class="chip-cloud">
+              ${data.trending_categories.map((c) => `
+                <span class="chip" data-cat-jump="${esc(c.id)}">${esc(c.name)} <small class="text-muted">(${c.posts_count})</small></span>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+
+        <div class="grid-2 mb-3">
+          ${spotlightSection("Trending in Mumbai", data.spotlights.mumbai)}
+          ${spotlightSection("Trending in Palghar District", data.spotlights.palghar)}
+          ${spotlightSection("Trending in Vasai-Virar", data.spotlights.vasai_virar)}
+          ${spotlightSection("Trending Near You", data.spotlights.nearby)}
+        </div>
+
+        <div class="tab-bar" id="explore-tabs">
+          <button class="tab-btn active" data-etab="trending">Trending Posts</button>
+          <button class="tab-btn" data-etab="photos">Popular Photos</button>
+          <button class="tab-btn" data-etab="videos">Popular Videos</button>
+          <button class="tab-btn" data-etab="recent">Recently Published</button>
+        </div>
+        <div id="explore-feed"></div>
+      `;
+
+      const feedEl = modeBody.querySelector("#explore-feed");
+      const renderTab = (key) => {
+        const list = key === "photos" ? data.popular_photos : key === "videos" ? data.popular_videos : key === "recent" ? data.recent_posts : data.trending_posts;
+        feedEl.innerHTML = list.length ? list.map((p) => renderPostCard(p, state)).join("") : `<div class="card text-sm text-muted">No matching posts yet.</div>`;
+        bindPostInteractions(feedEl, state, () => renderExplorePage(container, state));
       };
+      renderTab("trending");
+
+      modeBody.querySelectorAll("[data-etab]").forEach((b) => {
+        b.onclick = () => {
+          modeBody.querySelectorAll("[data-etab]").forEach((x) => x.classList.toggle("active", x === b));
+          renderTab(b.dataset.etab);
+        };
+      });
+      bindExploreCommon();
+    };
+
+    container.querySelectorAll("[data-emode]").forEach((btn) => {
+      btn.onclick = () => renderMode(btn.dataset.emode);
     });
-    container.querySelectorAll("[data-tag-jump]").forEach((el) => {
-      el.onclick = () => {
-        state.searchFilters.hashtag = el.dataset.tagJump;
-        window.location.hash = "#search";
-      };
-    });
-    container.querySelectorAll("[data-loc-jump]").forEach((el) => {
-      el.onclick = () => {
-        state.selectedLocationId = el.dataset.locJump;
-        window.location.hash = "#nearby";
-      };
-    });
-    container.querySelectorAll("[data-open-post]").forEach((el) => {
-      el.onclick = () => openCommentsModal(el.dataset.openPost, state, () => renderExplorePage(container, state));
-    });
+
+    renderMode(activeMode);
   } catch (err) {
     container.innerHTML = `<div class="card text-danger">${esc(err.message)}</div>`;
   }
@@ -938,7 +1108,9 @@ export async function renderNotificationsPage(container, state, refreshShell) {
       <button class="btn btn-outline btn-sm" id="notif-read-all">Mark All Read</button>
     </div>
     <div class="card">
-      ${res.notifications.length ? res.notifications.map((n) => `
+      ${res.notifications.length ? res.notifications.map((n) => {
+        const safeLink = n.link_url && /^#[A-Za-z0-9_/-]+$/.test(n.link_url) ? n.link_url : "";
+        return `
         <div class="comment-item ${n.is_read ? "" : "fw-600"}" style="${n.is_read ? "opacity:0.78" : ""}">
           <div class="flex-between">
             <span class="badge">${esc(n.type.replace("_", " "))}</span>
@@ -946,9 +1118,13 @@ export async function renderNotificationsPage(container, state, refreshShell) {
           </div>
           <div class="text-sm mt-1">${esc(n.title)}</div>
           <div class="text-xs text-secondary">${esc(n.body)}</div>
-          ${n.post_id ? `<button class="btn btn-ghost btn-xs mt-1" data-notif-post="${esc(n.post_id)}" data-notif-id="${esc(n.id)}">Open Post</button>` : ""}
+          <div class="flex gap-2 flex-wrap mt-1">
+            ${n.post_id ? `<button class="btn btn-ghost btn-xs" data-notif-post="${esc(n.post_id)}" data-notif-id="${esc(n.id)}">Open Post</button>` : ""}
+            ${!n.post_id && safeLink ? `<button class="btn btn-ghost btn-xs" data-notif-nav="${esc(safeLink)}" data-notif-id="${esc(n.id)}">View Update</button>` : ""}
+          </div>
         </div>
-      `).join("") : `<p class="text-sm text-muted">No notifications yet.</p>`}
+      `;
+      }).join("") : `<p class="text-sm text-muted">No notifications yet.</p>`}
     </div>
   `;
   container.querySelector("#notif-read-all").onclick = async () => {
@@ -961,6 +1137,13 @@ export async function renderNotificationsPage(container, state, refreshShell) {
       await apiFetch(`/api/notifications/${btn.dataset.notifId}/read`, { method: "POST" });
       await refreshShell();
       openCommentsModal(btn.dataset.notifPost, state, () => {});
+    };
+  });
+  container.querySelectorAll("[data-notif-nav]").forEach((btn) => {
+    btn.onclick = async () => {
+      await apiFetch(`/api/notifications/${btn.dataset.notifId}/read`, { method: "POST" });
+      await refreshShell();
+      window.location.hash = btn.dataset.notifNav;
     };
   });
 }

@@ -1,6 +1,7 @@
 import asyncio
 import io
 import os
+import re
 import sqlite3
 import tempfile
 import time
@@ -3760,6 +3761,58 @@ Promise.all([runCase(false), runCase(true)])
         )
         self.assertEqual(fb_proc.returncode, 0, f"Map fallback test failed:\n{fb_proc.stdout}\n{fb_proc.stderr}")
         self.assertIn("MAP_SVG_FALLBACK_TESTS_OK", fb_proc.stdout)
+
+    def test_26_stage2_task1_navigation_ux_contract(self):
+        # 1. Verify HTML shell navigation structure (desktop 5 primary + shortcuts, mobile 5 bottom + drawer)
+        res = self.client.get("/")
+        self.assertEqual(res.status_code, 200)
+        html = res.text
+
+        # Desktop 5 primary links in #side-nav
+        side_nav_match = re.search(r'<nav class="side-nav" id="side-nav"[^>]*>(.*?)</nav>', html, re.S)
+        self.assertIsNotNone(side_nav_match)
+        side_nav_links = re.findall(r'data-nav="([^"]+)"', side_nav_match.group(1))
+        self.assertEqual(side_nav_links, ["home", "explore", "map", "communities", "profile"])
+
+        # Desktop Shortcuts preserves secondary routes + unread badge IDs
+        self.assertIn('class="sidebar-shortcuts"', html)
+        for required_id in [
+            'id="side-notif-badge"',
+            'id="side-msg-badge"',
+            'id="side-admin-link"',
+            'id="sidebar-create-btn"',
+            'id="mobile-notif-badge"',
+            'id="mobile-msg-badge"',
+            'id="mobile-admin-link"',
+            'id="mobile-create-btn"',
+            'id="mobile-menu-btn"',
+            'id="mobile-shortcuts-drawer"',
+        ]:
+            self.assertIn(required_id, html)
+
+        # Duplicated mobile quick strip removed; 5-slot mobile bottom bar matches approved design
+        self.assertNotIn("mobile-quick-strip", html)
+        mnav_match = re.search(r'<nav class="mobile-bottom-nav" id="mobile-bottom-nav"[^>]*>(.*?)</nav>', html, re.S)
+        self.assertIsNotNone(mnav_match)
+        mnav_links = re.findall(r'data-nav="([^"]+)"', mnav_match.group(1))
+        self.assertEqual(mnav_links, ["home", "explore", "map", "communities"])
+
+        # 2. Verify JS routing, Explore/Pulse consolidation, Communities hub, modal cleanup & notification link_url handling
+        root = Path(__file__).resolve().parent.parent
+        app_js = (root / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        pages_js = (root / "static" / "js" / "pages.js").read_text(encoding="utf-8")
+        eco_js = (root / "static" / "js" / "pages_ecosystem.js").read_text(encoding="utf-8")
+
+        self.assertIn("closeModal()", app_js)
+        self.assertIn("closeLightbox()", app_js)
+        self.assertIn('if (["groups", "civic", "events"].includes(section)) return "communities";', app_js)
+        self.assertIn('if (section === "pulse") return "explore";', app_js)
+        self.assertIn("renderCommunitiesPage", app_js)
+        self.assertIn('id="home-location-select"', pages_js)
+        self.assertNotIn('<div class="hero-banner">', pages_js)
+        self.assertIn("data-notif-nav", pages_js)
+        self.assertIn("renderCommunitiesPage", eco_js)
+        self.assertIn('renderExplorePage(container, state, { initialTab: "pulse" })', eco_js)
 
 
 if __name__ == "__main__":

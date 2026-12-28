@@ -1,6 +1,8 @@
 import { apiFetch, esc } from "./api.js";
 import {
   avatarHtml,
+  closeLightbox,
+  closeModal,
   ICONS,
   openAuthModal,
   openCommentsModal,
@@ -19,13 +21,10 @@ import {
   renderSearchPage,
 } from "./pages.js";
 import {
-  renderCivicWatchPage,
-  renderEventsAndPollsPage,
-  renderGroupsPage,
+  renderCommunitiesPage,
   renderLiveStoriesPage,
   renderMyLocationsPage,
   renderPrismMapPage,
-  renderPrismPulsePage,
 } from "./pages_ecosystem.js";
 
 const state = {
@@ -149,7 +148,7 @@ function updateShellUI() {
   updateBadge("side-msg-badge", state.unreadMessages);
   updateBadge("mobile-msg-badge", state.unreadMessages);
 
-  // Sidebar auth box
+  // Sidebar & Mobile Drawer auth box
   const authBox = document.getElementById("sidebar-auth-box");
   if (authBox) {
     if (state.user) {
@@ -168,6 +167,38 @@ function updateShellUI() {
         await refreshSessionAndMeta();
         route();
       });
+    }
+  }
+
+  const mAuthBox = document.getElementById("mobile-drawer-auth");
+  if (mAuthBox) {
+    if (state.user) {
+      mAuthBox.innerHTML = `
+        <a href="#profile" class="flex-between" style="gap:0.5rem;">
+          <div class="flex-center" style="min-width:0;">
+            ${avatarHtml(state.user, "avatar-sm")}
+            <div style="min-width:0;">
+              <div class="fw-600 text-sm" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(state.user.display_name)}</div>
+              <div class="text-xs text-muted">@${esc(state.user.username)} &middot; Area: ${esc(locName)}</div>
+            </div>
+          </div>
+          <span class="btn btn-outline btn-xs">Profile</span>
+        </a>
+      `;
+    } else {
+      mAuthBox.innerHTML = `
+        <div class="flex-between gap-2">
+          <span class="text-xs text-muted">Area: <strong>${esc(locName)}</strong></span>
+          <button class="btn btn-primary btn-xs" id="mobile-drawer-signin-btn">Sign In / Join</button>
+        </div>
+      `;
+      mAuthBox.querySelector("#mobile-drawer-signin-btn").onclick = () => {
+        closeMobileDrawer();
+        openAuthModal(state, async () => {
+          await refreshSessionAndMeta();
+          route();
+        });
+      };
     }
   }
 
@@ -249,34 +280,84 @@ async function refreshRightRailTrending() {
   }
 }
 
+function closeMobileDrawer() {
+  const drawer = document.getElementById("mobile-shortcuts-drawer");
+  const btn = document.getElementById("mobile-menu-btn");
+  if (drawer) drawer.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function toggleMobileDrawer() {
+  const drawer = document.getElementById("mobile-shortcuts-drawer");
+  const btn = document.getElementById("mobile-menu-btn");
+  if (!drawer) return;
+  const willOpen = drawer.classList.contains("hidden");
+  drawer.classList.toggle("hidden", !willOpen);
+  if (btn) btn.setAttribute("aria-expanded", willOpen ? "true" : "false");
+}
+
+function resolveNavKey(section) {
+  if (section === "post") return "home";
+  if (section === "pulse") return "explore";
+  if (["groups", "civic", "events"].includes(section)) return "communities";
+  return section;
+}
+
 async function route() {
   const rawHash = window.location.hash || "#home";
-  const [section, param] = rawHash.replace(/^#/, "").split("/");
-  const activeKey = section || "home";
+  const segments = rawHash.replace(/^#/, "").split("/").filter(Boolean);
+  const activeKey = segments[0] || "home";
+  const param = segments[1] || null;
+  const subParam = segments[2] || null;
+  const navKey = resolveNavKey(activeKey);
+
+  closeLightbox();
+  closeModal();
+  closeMobileDrawer();
+
+  if (state._leafletMap && activeKey !== "map") {
+    try {
+      state._leafletMap.remove();
+    } catch {
+      /* ignore cleanup errors */
+    }
+    state._leafletMap = null;
+  }
 
   document.querySelectorAll("[data-nav]").forEach((el) => {
-    el.classList.toggle("active", el.dataset.nav === activeKey);
+    const isActive = el.dataset.nav === navKey;
+    el.classList.toggle("active", isActive);
+    if (isActive) {
+      el.setAttribute("aria-current", "page");
+    } else {
+      el.removeAttribute("aria-current");
+    }
+  });
+  document.querySelectorAll("[data-shortcut='pulse']").forEach((el) => {
+    el.classList.toggle("active", activeKey === "pulse");
   });
 
   const container = document.getElementById("page-container");
   if (activeKey === "home") {
     await renderHomePage(container, state, refreshAndRoute);
   } else if (activeKey === "pulse") {
-    await renderPrismPulsePage(container, state);
+    await renderExplorePage(container, state, { initialTab: "pulse" });
+  } else if (activeKey === "explore") {
+    await renderExplorePage(container, state, { initialTab: param === "pulse" ? "pulse" : "trending" });
   } else if (activeKey === "map") {
     await renderPrismMapPage(container, state);
+  } else if (activeKey === "communities") {
+    await renderCommunitiesPage(container, state, param, subParam);
   } else if (activeKey === "stories") {
-    await renderLiveStoriesPage(container, state, param || null);
+    await renderLiveStoriesPage(container, state, param);
   } else if (activeKey === "locations") {
     await renderMyLocationsPage(container, state, refreshAndRoute);
   } else if (activeKey === "civic") {
-    await renderCivicWatchPage(container, state, param || null);
+    await renderCommunitiesPage(container, state, "civic", param);
   } else if (activeKey === "groups") {
-    await renderGroupsPage(container, state, param || null);
+    await renderCommunitiesPage(container, state, "groups", param);
   } else if (activeKey === "events") {
-    await renderEventsAndPollsPage(container, state);
-  } else if (activeKey === "explore") {
-    await renderExplorePage(container, state);
+    await renderCommunitiesPage(container, state, "events", null);
   } else if (activeKey === "nearby") {
     await renderNearbyPage(container, state, updateShellUI);
   } else if (activeKey === "categories") {
@@ -288,13 +369,17 @@ async function route() {
   } else if (activeKey === "messages") {
     await renderMessagesPage(container, state, refreshSessionAndMeta);
   } else if (activeKey === "profile") {
-    await renderProfilePage(container, state, param || null, refreshAndRoute);
+    await renderProfilePage(container, state, param, refreshAndRoute);
   } else if (activeKey === "admin") {
     await renderAdminPage(container, state);
   } else if (activeKey === "post" && param) {
     await renderHomePage(container, state, refreshAndRoute);
     openCommentsModal(param, state, route);
   } else {
+    document.querySelectorAll("[data-nav='home']").forEach((el) => {
+      el.classList.add("active");
+      el.setAttribute("aria-current", "page");
+    });
     await renderHomePage(container, state, refreshAndRoute);
   }
 }
@@ -347,6 +432,24 @@ async function init() {
   document.getElementById("mobile-search-btn").onclick = () => (window.location.hash = "#search");
   document.getElementById("mobile-notif-btn").onclick = () => (window.location.hash = "#notifications");
   document.getElementById("mobile-msg-btn").onclick = () => (window.location.hash = "#messages");
+  const mobileMenuBtn = document.getElementById("mobile-menu-btn");
+  if (mobileMenuBtn) {
+    mobileMenuBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      toggleMobileDrawer();
+    };
+  }
+  document.addEventListener("click", (ev) => {
+    const drawer = document.getElementById("mobile-shortcuts-drawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      if (!drawer.contains(ev.target) && !ev.target.closest("#mobile-menu-btn")) {
+        closeMobileDrawer();
+      }
+    }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeMobileDrawer();
+  });
 
   const setLang = (lang) => {
     state.language = lang;
