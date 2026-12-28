@@ -3442,6 +3442,69 @@ console.log("CODE_GS_REPLAY_TESTS_OK");
         self.assertEqual(proc.returncode, 0, f"Code.gs harness failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
         self.assertIn("CODE_GS_REPLAY_TESTS_OK", proc.stdout)
 
+    def test_24_stage2_task2_profile_get_no_write_regression(self):
+        from app.utils import recompute_reputation
+
+        self.client.post("/api/auth/logout")
+        orig_dev = os.environ.get("PRISM_ALLOW_DEV_TOKENS")
+        os.environ["PRISM_ALLOW_DEV_TOKENS"] = "1"
+        try:
+            reg = self.client.post(
+                "/api/auth/register",
+                json={
+                    "username": "readonly_rep_user",
+                    "display_name": "Readonly Rep",
+                    "email": "readonly_rep@example.com",
+                    "password": "Password123",
+                    "location_id": "loc-palghar",
+                },
+            )
+            self.assertEqual(reg.status_code, 201)
+            uid = reg.json()["user"]["id"]
+        finally:
+            if orig_dev is None:
+                os.environ.pop("PRISM_ALLOW_DEV_TOKENS", None)
+            else:
+                os.environ["PRISM_ALLOW_DEV_TOKENS"] = orig_dev
+
+        # 1. With no reporter_reputation row present, GET /api/users/{username} must NOT insert one
+        with db_session() as conn:
+            conn.execute("DELETE FROM reporter_reputation WHERE user_id = ?", (uid,))
+            self.assertIsNone(
+                conn.execute("SELECT * FROM reporter_reputation WHERE user_id = ?", (uid,)).fetchone()
+            )
+
+        with patch("app.routes_users.recompute_reputation", wraps=recompute_reputation) as rep_spy:
+            r1 = self.client.get("/api/users/readonly_rep_user")
+            self.assertEqual(r1.status_code, 200)
+            self.assertIn("reputation", r1.json()["profile"])
+            rep_spy.assert_called_once()
+            self.assertIs(rep_spy.call_args.kwargs.get("persist"), False)
+
+        with db_session() as conn:
+            self.assertIsNone(
+                conn.execute("SELECT * FROM reporter_reputation WHERE user_id = ?", (uid,)).fetchone()
+            )
+            # 2. With a stale sentinel row in reporter_reputation, GET must NOT overwrite or touch it
+            sentinel_ts = "2020-01-01T00:00:00Z"
+            conn.execute(
+                """
+                INSERT INTO reporter_reputation (user_id, score, verified_posts_count, accepted_evidence_count, accepted_corrections_count, constructive_comments_count, updated_at)
+                VALUES (?, 9999, 0, 0, 0, 0, ?)
+                """,
+                (uid, sentinel_ts),
+            )
+
+        r2 = self.client.get("/api/users/readonly_rep_user")
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json()["profile"]["reputation"]["score"], 0)
+
+        with db_session() as conn:
+            row = conn.execute("SELECT score, updated_at FROM reporter_reputation WHERE user_id = ?", (uid,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["score"], 9999)
+            self.assertEqual(row["updated_at"], sentinel_ts)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

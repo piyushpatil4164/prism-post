@@ -32,35 +32,141 @@ export function showToast(message, type = "info") {
   setTimeout(() => el.remove(), 3800);
 }
 
+let _lastModalTrigger = null;
+let _lastLightboxTrigger = null;
+
+function _isModalVisible(el) {
+  return Boolean(el && !el.classList.contains("hidden"));
+}
+
+function _onModalKeyDown(ev) {
+  if (ev.key !== "Escape") return;
+  if (_isModalVisible(document.getElementById("lightbox-root"))) return;
+  const root = document.getElementById("modal-root");
+  if (_isModalVisible(root)) {
+    ev.preventDefault();
+    closeModal();
+  }
+}
+
+function _onLightboxKeyDown(ev) {
+  if (ev.key !== "Escape") return;
+  const root = document.getElementById("lightbox-root");
+  if (_isModalVisible(root)) {
+    ev.preventDefault();
+    closeLightbox();
+  }
+}
+
+function _focusFirstModalElement(box) {
+  if (!box) return;
+  const selectors = [
+    "[autofocus]:not([disabled])",
+    "input:not([type='hidden']):not([disabled]), select:not([disabled]), textarea:not([disabled])",
+    "button:not([disabled]), a[href]",
+  ];
+  for (const sel of selectors) {
+    const candidate = box.querySelector(sel);
+    if (candidate instanceof HTMLElement && candidate.offsetParent !== null) {
+      candidate.focus();
+      return;
+    }
+  }
+  box.focus();
+}
+
 export function openModal(html, wide = false) {
   const root = document.getElementById("modal-root");
-  root.innerHTML = `<div class="modal-box ${wide ? "modal-wide" : ""}">${html}</div>`;
+  if (!root) return null;
+  if (root.classList.contains("hidden")) {
+    _lastModalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+
+  root.setAttribute("role", "dialog");
+  root.setAttribute("aria-modal", "true");
+  root.innerHTML = `<div class="modal-box ${wide ? "modal-wide" : ""}" tabindex="-1">${html}</div>`;
+  const box = root.querySelector(".modal-box");
+
+  const heading = box && box.querySelector("h1, h2, h3, h4, [data-modal-title], strong");
+  if (heading) {
+    if (!heading.id) heading.id = "prism-modal-title";
+    root.setAttribute("aria-labelledby", heading.id);
+    root.removeAttribute("aria-label");
+  } else {
+    root.removeAttribute("aria-labelledby");
+    root.setAttribute("aria-label", "Dialog");
+  }
+
   root.classList.remove("hidden");
   root.onclick = (ev) => {
     if (ev.target === root) closeModal();
   };
-  return root.querySelector(".modal-box");
+  document.removeEventListener("keydown", _onModalKeyDown);
+  document.addEventListener("keydown", _onModalKeyDown);
+  _focusFirstModalElement(box);
+  return box;
 }
 
 export function closeModal() {
   const root = document.getElementById("modal-root");
-  root.classList.add("hidden");
-  root.innerHTML = "";
+  document.removeEventListener("keydown", _onModalKeyDown);
+  if (root) {
+    root.classList.add("hidden");
+    root.innerHTML = "";
+    root.removeAttribute("aria-labelledby");
+    root.removeAttribute("aria-label");
+    root.onclick = null;
+  }
+  const trigger = _lastModalTrigger;
+  _lastModalTrigger = null;
+  if (trigger && trigger.isConnected) {
+    trigger.focus();
+  }
 }
 
-export function openLightbox(src) {
+export function closeLightbox() {
   const root = document.getElementById("lightbox-root");
+  document.removeEventListener("keydown", _onLightboxKeyDown);
+  if (root) {
+    root.classList.add("hidden");
+    root.innerHTML = "";
+    root.onclick = null;
+  }
+  const trigger = _lastLightboxTrigger;
+  _lastLightboxTrigger = null;
+  if (trigger && trigger.isConnected) {
+    trigger.focus();
+  }
+}
+
+export function openLightbox(src, triggerEl = null) {
+  const root = document.getElementById("lightbox-root");
+  if (!root) return;
+  if (root.classList.contains("hidden")) {
+    const fallback = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    _lastLightboxTrigger = triggerEl instanceof HTMLElement ? triggerEl : fallback;
+  }
+  root.setAttribute("role", "dialog");
+  root.setAttribute("aria-modal", "true");
+  root.setAttribute("aria-label", "Image viewer");
   root.innerHTML = `
-    <button class="lightbox-close" aria-label="Close viewer">&times;</button>
+    <button class="lightbox-close" type="button" aria-label="Close viewer">&times;</button>
     <img src="${esc(src)}" alt="Full size media preview" />
   `;
   root.classList.remove("hidden");
   root.onclick = (ev) => {
     if (ev.target === root || ev.target.classList.contains("lightbox-close")) {
-      root.classList.add("hidden");
-      root.innerHTML = "";
+      closeLightbox();
     }
   };
+  document.removeEventListener("keydown", _onLightboxKeyDown);
+  document.addEventListener("keydown", _onLightboxKeyDown);
+  const closeBtn = root.querySelector(".lightbox-close");
+  if (closeBtn instanceof HTMLElement) {
+    requestAnimationFrame(() => {
+      if (closeBtn.isConnected && _isModalVisible(root)) closeBtn.focus();
+    });
+  }
 }
 
 export function avatarHtml(user, sizeClass = "") {
@@ -109,7 +215,7 @@ export function renderPostCard(post, state, options = {}) {
         if (m.media_type === "video") {
           return `<video class="post-video" src="${esc(m.url)}" controls preload="metadata"></video>`;
         }
-        return `<img class="post-media-item" src="${esc(m.url)}" alt="${esc(post.caption)}" loading="lazy" data-lightbox="${esc(m.url)}" />`;
+        return `<img class="post-media-item" src="${esc(m.url)}" alt="${esc(post.caption)}" loading="lazy" tabindex="0" role="button" data-lightbox="${esc(m.url)}" />`;
       })
       .join("");
     mediaHtml = `
