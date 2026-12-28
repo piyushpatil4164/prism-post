@@ -19,7 +19,14 @@ import {
 
 export function bindPostInteractions(container, state, reloadFn) {
   container.querySelectorAll("[data-lightbox]").forEach((img) => {
-    img.onclick = () => openLightbox(img.dataset.lightbox);
+    img.onclick = () => openLightbox(img.dataset.lightbox, img);
+    img.onkeydown = (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        openLightbox(img.dataset.lightbox, img);
+      }
+    };
   });
 
   container.querySelectorAll("[data-reveal-sensitive]").forEach((btn) => {
@@ -1648,7 +1655,7 @@ export async function renderAdminPage(container, state) {
                     <button class="btn btn-outline btn-xs" data-u-susp="${esc(u.id)}" data-val="${u.is_suspended ? "0" : "1"}">${u.is_suspended ? "Unsuspend" : "Suspend"}</button>
                     ${state.user.role === "admin" ? `
                       <button class="btn btn-outline btn-xs" data-u-badge="${esc(u.id)}" data-val="${u.is_verified_badge ? "0" : "1"}">${u.is_verified_badge ? "Revoke Verified" : "Verify Account"}</button>
-                      <button class="btn btn-teal btn-xs" data-u-repbadge="${esc(u.id)}">Grant Reporter Badge</button>
+                      <button class="btn btn-teal btn-xs" data-u-repbadge="${esc(u.id)}" data-u-name="${esc(u.username)}">Grant Reporter Badge</button>
                       <button class="btn btn-danger btn-xs" data-u-ban="${esc(u.id)}" data-val="${u.is_banned ? "0" : "1"}">${u.is_banned ? "Unban" : "Ban"}</button>
                     ` : ""}
                   </div>
@@ -1672,14 +1679,68 @@ export async function renderAdminPage(container, state) {
       };
     });
     body.querySelectorAll("[data-u-repbadge]").forEach((b) => {
-      b.onclick = async () => {
-        const code = prompt("Enter badge code (community_reporter, local_contributor, trusted_contributor, verified_journalist):", "trusted_contributor");
-        if (!code) return;
-        try {
-          await apiFetch(`/api/admin/users/${b.dataset.uRepbadge}/badges`, { method: "POST", body: { badge_code: code.trim(), grant: true, reason: "Awarded by administrator" } });
-          showToast("Reporter badge granted!", "success");
-          renderAdminPage(container, state);
-        } catch (err) { showToast(err.message, "error"); }
+      b.onclick = () => {
+        const targetId = b.dataset.uRepbadge;
+        const targetUsername = b.dataset.uName || "contributor";
+        const modal = openModal(`
+          <div class="flex-between mb-3">
+            <h3 id="repbadge-modal-title" style="margin:0;">Manage Reporter Badge</h3>
+            <button type="button" class="btn btn-ghost btn-sm" id="repbadge-close-btn" aria-label="Close badge dialog">Close</button>
+          </div>
+          <p class="text-xs text-muted mb-3">Update reporter badge for <strong>@${esc(targetUsername)}</strong>.</p>
+          <form id="admin-repbadge-form">
+            <div class="form-group">
+              <label class="form-label" for="repbadge-code">Badge</label>
+              <select class="select" id="repbadge-code" name="badge_code">
+                <option value="trusted_contributor" selected>Trusted Contributor</option>
+                <option value="community_reporter">Community Reporter</option>
+                <option value="local_contributor">Local Contributor</option>
+                <option value="verified_journalist">Verified Journalist</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="repbadge-action">Action</label>
+              <select class="select" id="repbadge-action" name="action">
+                <option value="grant" selected>Grant / Activate</option>
+                <option value="revoke">Revoke</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label class="form-label" for="repbadge-reason">Reason</label>
+              <input class="input" id="repbadge-reason" name="reason" maxlength="200" value="Awarded by administrator" />
+            </div>
+            <div class="flex gap-2">
+              <button class="btn btn-primary" type="submit">Save Badge</button>
+              <button class="btn btn-outline" type="button" id="repbadge-cancel-btn">Cancel</button>
+            </div>
+          </form>
+        `);
+        if (!modal) return;
+        modal.querySelector("#repbadge-close-btn").onclick = closeModal;
+        modal.querySelector("#repbadge-cancel-btn").onclick = closeModal;
+        modal.querySelector("#admin-repbadge-form").onsubmit = async (ev) => {
+          ev.preventDefault();
+          const submitBtn = modal.querySelector('button[type="submit"]');
+          if (submitBtn) submitBtn.disabled = true;
+          const fd = new FormData(ev.target);
+          const grant = fd.get("action") !== "revoke";
+          try {
+            await apiFetch(`/api/admin/users/${targetId}/badges`, {
+              method: "POST",
+              body: {
+                badge_code: String(fd.get("badge_code") || "trusted_contributor").trim(),
+                grant,
+                reason: String(fd.get("reason") || "").trim(),
+              },
+            });
+            closeModal();
+            showToast(grant ? "Reporter badge granted!" : "Reporter badge revoked.", "success");
+            renderAdminPage(container, state);
+          } catch (err) {
+            if (submitBtn) submitBtn.disabled = false;
+            showToast(err.message, "error");
+          }
+        };
       };
     });
     body.querySelectorAll("[data-u-ban]").forEach((b) => {
