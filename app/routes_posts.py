@@ -1045,8 +1045,12 @@ async def map_posts(request: Request):
     area = qp.get("area", "").strip()
     q = qp.get("q", "").strip()
     hours = qp.get("hours", "").strip()
+    verification_status = qp.get("verification_status", "").strip()
     if hours and hours not in {"6", "24", "72", "168"}:
         raise HTTPException(status_code=400, detail="Invalid hours filter. Use 6, 24, 72, or 168.")
+    if verification_status and verification_status not in VALID_VERIFICATION_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid verification_status filter.")
+    norm_media_type = normalize_post_type(qp.get("post_type", ""), qp.get("media_type", ""))
 
     def _work(conn):
         viewer = get_current_user(conn, request)
@@ -1075,6 +1079,14 @@ async def map_posts(request: Request):
             params.extend([like_q, like_q, like_q, like_q])
         if hours in {"6", "24", "72", "168"}:
             where.append(f"ps.created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-{int(hours)} hours')")
+        if verification_status:
+            where.append("ps.verification_status = ?")
+            params.append(verification_status)
+        if norm_media_type == "text":
+            where.append("NOT EXISTS(SELECT 1 FROM post_media pm WHERE pm.post_id = ps.id)")
+        elif norm_media_type in {"image", "video"}:
+            where.append("EXISTS(SELECT 1 FROM post_media pm WHERE pm.post_id = ps.id AND pm.media_type = ?)")
+            params.append(norm_media_type)
 
         rows = conn.execute(
             f"{_BASE_POST_SELECT} WHERE {' AND '.join(where)} ORDER BY ps.is_breaking DESC, ps.created_at DESC LIMIT 80",

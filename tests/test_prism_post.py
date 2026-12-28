@@ -3505,6 +3505,262 @@ console.log("CODE_GS_REPLAY_TESTS_OK");
             self.assertEqual(row["score"], 9999)
             self.assertEqual(row["updated_at"], sentinel_ts)
 
+    def test_25_stage2_task4_map_posts_filters_and_leaflet_assets(self):
+        # 1. Verify locally vendored Leaflet assets are served cleanly with CSP intact
+        for asset in (
+            "/static/vendor/leaflet/leaflet.js",
+            "/static/vendor/leaflet/leaflet.css",
+            "/static/vendor/leaflet/images/marker-icon.png",
+        ):
+            r = self.client.get(asset)
+            self.assertEqual(r.status_code, 200, f"Missing vendored asset {asset}")
+
+        home_resp = self.client.get("/")
+        self.assertEqual(home_resp.status_code, 200)
+        self.assertIn("script-src 'self'", home_resp.headers.get("content-security-policy", ""))
+        self.assertIn("/static/vendor/leaflet/leaflet.js", home_resp.text)
+        self.assertIn("/static/vendor/leaflet/leaflet.css", home_resp.text)
+
+        # 2. Seed distinct text, photo, and verified/disputed posts in loc-palghar
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+
+        p_text = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "MapFilterTextOnlyPalghar",
+                "description": "Text-only update for map filter test",
+                "category_id": "cat-traffic",
+                "location_id": "loc-palghar",
+                "location_label": "Palghar Station",
+            },
+        )
+        self.assertEqual(p_text.status_code, 201)
+        pid_text = p_text.json()["post"]["id"]
+
+        p_photo = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "MapFilterPhotoVerifiedPalghar",
+                "description": "Photo report verified for map filter test",
+                "category_id": "cat-weather",
+                "location_id": "loc-palghar",
+                "location_label": "Palghar West",
+            },
+            files={"media": ("map_photo.png", _make_png_bytes(), "image/png")},
+        )
+        self.assertEqual(p_photo.status_code, 201)
+        pid_photo = p_photo.json()["post"]["id"]
+
+        self.assertEqual(
+            self.client.post(
+                f"/api/admin/posts/{pid_photo}/verify",
+                json={"verification_status": "verified", "notes": "Confirmed on map test"},
+            ).status_code,
+            200,
+        )
+
+        # 3. Default GET /api/map/posts without new filters returns both
+        base_res = self.client.get("/api/map/posts", params={"location_id": "loc-palghar"})
+        self.assertEqual(base_res.status_code, 200)
+        base_ids = {p["id"] for p in base_res.json()["posts"]}
+        self.assertIn(pid_text, base_ids)
+        self.assertIn(pid_photo, base_ids)
+
+        # 4. Individual & combined verification_status and post_type filters
+        ver_res = self.client.get("/api/map/posts", params={"location_id": "loc-palghar", "verification_status": "verified"})
+        self.assertEqual(ver_res.status_code, 200)
+        ver_ids = {p["id"] for p in ver_res.json()["posts"]}
+        self.assertIn(pid_photo, ver_ids)
+        self.assertNotIn(pid_text, ver_ids)
+
+        txt_res = self.client.get("/api/map/posts", params={"location_id": "loc-palghar", "post_type": "text"})
+        self.assertEqual(txt_res.status_code, 200)
+        txt_ids = {p["id"] for p in txt_res.json()["posts"]}
+        self.assertIn(pid_text, txt_ids)
+        self.assertNotIn(pid_photo, txt_ids)
+
+        pho_res = self.client.get("/api/map/posts", params={"location_id": "loc-palghar", "post_type": "photo"})
+        self.assertEqual(pho_res.status_code, 200)
+        pho_ids = {p["id"] for p in pho_res.json()["posts"]}
+        self.assertIn(pid_photo, pho_ids)
+        self.assertNotIn(pid_text, pho_ids)
+
+        combo_res = self.client.get(
+            "/api/map/posts",
+            params={
+                "location_id": "loc-palghar",
+                "category_id": "cat-weather",
+                "verification_status": "verified",
+                "post_type": "photo",
+                "hours": "24",
+                "q": "MapFilterPhotoVerifiedPalghar",
+            },
+        )
+        self.assertEqual(combo_res.status_code, 200)
+        self.assertEqual([p["id"] for p in combo_res.json()["posts"]], [pid_photo])
+
+        empty_combo = self.client.get(
+            "/api/map/posts",
+            params={"location_id": "loc-palghar", "verification_status": "verified", "post_type": "text", "q": "MapFilter"},
+        )
+        self.assertEqual(empty_combo.status_code, 200)
+        self.assertEqual(empty_combo.json()["posts"], [])
+
+        # 5. Invalid filters return HTTP 400
+        self.assertEqual(self.client.get("/api/map/posts", params={"verification_status": "bogus"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/map/posts", params={"post_type": "audio"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/map/posts", params={"hours": "12"}).status_code, 400)
+        self.assertEqual(
+            self.client.get("/api/map/posts", params={"post_type": "video", "media_type": "text"}).status_code,
+            400,
+        )
+
+        # 6. Verify frontend SVG fallback (missing Leaflet & OSM tileerror fallback) using Node harness
+        import json as _json
+        import subprocess
+
+        eco_js_path = Path(__file__).resolve().parent.parent / "static" / "js" / "pages_ecosystem.js"
+        fallback_driver = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const code = fs.readFileSync(process.argv[1], "utf8")
+  .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];\s*/g, "")
+  .replace(/export\s+async\s+function/g, "async function")
+  .replace(/export\s+function/g, "function");
+
+function makeElement(id) {
+  return {
+    id: id || "",
+    value: "",
+    innerHTML: "",
+    onclick: null,
+    onchange: null,
+    _listeners: {},
+    dataset: {},
+    addEventListener(ev, fn) { (this._listeners[ev] = this._listeners[ev] || []).push(fn); },
+    querySelector(sel) { return makeElement(sel); },
+    querySelectorAll() { return []; },
+  };
+}
+
+function makeFakeContainer() {
+  const nodes = {
+    "#map-q": makeElement("#map-q"),
+    "#map-cat": makeElement("#map-cat"),
+    "#map-loc": makeElement("#map-loc"),
+    "#map-hours": makeElement("#map-hours"),
+    "#map-verif": makeElement("#map-verif"),
+    "#map-ptype": makeElement("#map-ptype"),
+    "#map-reg-mmr": makeElement("#map-reg-mmr"),
+    "#map-reg-global": makeElement("#map-reg-global"),
+    "#map-toggle-view": makeElement("#map-toggle-view"),
+    "#map-stage-wrap": makeElement("#map-stage-wrap"),
+    "#map-preview-card": makeElement("#map-preview-card"),
+  };
+  return {
+    innerHTML: "",
+    _nodes: nodes,
+    querySelector(sel) { return nodes[sel] || makeElement(sel); },
+    querySelectorAll() { return []; },
+  };
+}
+
+const samplePosts = [
+  {
+    id: "post-map-fb-1",
+    caption: "Fallback Palghar Pin",
+    description: "Testing SVG fallback rendering",
+    created_at: new Date().toISOString(),
+    verification_status: "verified",
+    is_breaking: false,
+    is_anonymous: false,
+    likes_count: 2,
+    comments_count: 1,
+    author: { username: "reporter1" },
+    category: { id: "cat-traffic", name: "Traffic", color: "#2563eb" },
+    location: { id: "loc-palghar", label: "Palghar", latitude: 19.6967, longitude: 72.7699 },
+  },
+];
+
+let tileHandlers = {};
+let mapRemovedCount = 0;
+
+function runCase(withLeafletTileError) {
+  tileHandlers = {};
+  mapRemovedCount = 0;
+  const sandbox = {
+    console, Math, Number, String, Boolean, Object, Array, JSON, URLSearchParams, navigator: {},
+    esc: (v) => String(v ?? ""),
+    timeAgo: () => "1m",
+    verificationBadgeHtml: (s) => "<span>" + s + "</span>",
+    renderPostCard: (p) => "<div>" + p.caption + "</div>",
+    bindPostInteractions: () => {},
+    openCommentsModal: () => {},
+    showToast: () => {},
+    apiFetch: async () => ({ posts: samplePosts }),
+    window: {},
+  };
+  if (withLeafletTileError) {
+    sandbox.window.L = {
+      map() {
+        return {
+          setView() { return this; },
+          remove() { mapRemovedCount += 1; },
+        };
+      },
+      tileLayer() {
+        return {
+          on(ev, fn) { tileHandlers[ev] = fn; return this; },
+          addTo() { return this; },
+        };
+      },
+      divIcon(cfg) { return cfg; },
+      marker() {
+        return {
+          addTo() { return this; },
+          bindPopup() { return this; },
+          on() { return this; },
+        };
+      },
+    };
+  }
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox);
+  const container = makeFakeContainer();
+  const state = {
+    categories: [{ id: "cat-traffic", name: "Traffic" }],
+    locations: [{ id: "loc-palghar", name: "Palghar", is_primary_coverage: true, latitude: 19.6967, longitude: 72.7699 }],
+  };
+  return sandbox.renderPrismMapPage(container, state).then(() => {
+    const stage = container._nodes["#map-stage-wrap"];
+    if (withLeafletTileError) {
+      assert.ok(stage.innerHTML.includes('data-map-engine="leaflet-osm"'));
+      assert.strictEqual(typeof tileHandlers.tileerror, "function");
+      tileHandlers.tileerror();
+      tileHandlers.tileerror();
+      assert.strictEqual(mapRemovedCount, 1);
+    }
+    assert.ok(stage.innerHTML.includes('data-map-engine="svg-fallback"'), "Expected svg-fallback engine");
+    assert.ok(stage.innerHTML.includes('id="prism-map-svg"'), "Expected SVG element");
+    assert.ok(stage.innerHTML.includes('data-map-post="post-map-fb-1"'), "Expected mapped SVG pin");
+  });
+}
+
+Promise.all([runCase(false), runCase(true)])
+  .then(() => console.log("MAP_SVG_FALLBACK_TESTS_OK"))
+  .catch((err) => { console.error(err); process.exit(1); });
+"""
+        fb_proc = subprocess.run(
+            ["node", "-e", fallback_driver, str(eco_js_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(fb_proc.returncode, 0, f"Map fallback test failed:\n{fb_proc.stdout}\n{fb_proc.stderr}")
+        self.assertIn("MAP_SVG_FALLBACK_TESTS_OK", fb_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

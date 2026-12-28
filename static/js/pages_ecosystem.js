@@ -14,8 +14,41 @@ import { bindPostInteractions } from "./pages.js";
 
 /* ---------------- 1. PRISM MAP ---------------- */
 
+function _destroyLeafletMap(state) {
+  if (state && state._leafletMap) {
+    try {
+      state._leafletMap.remove();
+    } catch {
+      /* ignore cleanup errors */
+    }
+    state._leafletMap = null;
+  }
+}
+
+function _buildMapMarkerSvg(post) {
+  const color = esc(post.category?.color || "#2563eb");
+  if (post.is_breaking) {
+    return `<svg viewBox="0 0 28 28" width="26" height="26" aria-hidden="true"><polygon points="14,3 26,24 2,24" fill="#dc2626" stroke="#ffffff" stroke-width="2.2"/></svg>`;
+  }
+  if (post.verification_status === "verified") {
+    return `<svg viewBox="0 0 26 26" width="22" height="22" aria-hidden="true"><rect x="4" y="4" width="18" height="18" rx="4" fill="${color}" stroke="#ffffff" stroke-width="2.2"/></svg>`;
+  }
+  return `<svg viewBox="0 0 26 26" width="22" height="22" aria-hidden="true"><circle cx="13" cy="13" r="9" fill="${color}" stroke="#ffffff" stroke-width="2.2"/></svg>`;
+}
+
 export async function renderPrismMapPage(container, state) {
-  const filters = state.mapFilters || { category_id: "", location_id: "", q: "", hours: "", view: "map", region: "mmr" };
+  _destroyLeafletMap(state);
+
+  const filters = state.mapFilters || {
+    category_id: "",
+    location_id: "",
+    q: "",
+    hours: "",
+    verification_status: "",
+    post_type: "",
+    view: "map",
+    region: "mmr",
+  };
   state.mapFilters = filters;
 
   container.innerHTML = `
@@ -33,21 +66,37 @@ export async function renderPrismMapPage(container, state) {
       </div>
 
       <div class="grid-4">
-        <input class="input" id="map-q" value="${esc(filters.q)}" placeholder="Search location or event..." />
-        <select class="select" id="map-cat">
+        <input class="input" id="map-q" value="${esc(filters.q)}" placeholder="Search location or event..." aria-label="Search location or event" />
+        <select class="select" id="map-cat" aria-label="Filter by category">
           <option value="">All Categories</option>
           ${state.categories.map((c) => `<option value="${esc(c.id)}" ${filters.category_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
         </select>
-        <select class="select" id="map-loc">
+        <select class="select" id="map-loc" aria-label="Filter by area">
           <option value="">All Areas</option>
           ${state.locations.map((l) => `<option value="${esc(l.id)}" ${filters.location_id === l.id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}
         </select>
-        <select class="select" id="map-hours">
+        <select class="select" id="map-hours" aria-label="Filter by time">
           <option value="">Any Time</option>
           <option value="6" ${filters.hours === "6" ? "selected" : ""}>Last 6 hours</option>
           <option value="24" ${filters.hours === "24" ? "selected" : ""}>Last 24 hours</option>
           <option value="72" ${filters.hours === "72" ? "selected" : ""}>Last 3 days</option>
           <option value="168" ${filters.hours === "168" ? "selected" : ""}>Last 7 days</option>
+        </select>
+      </div>
+      <div class="grid-2 mt-2">
+        <select class="select" id="map-verif" aria-label="Filter by verification status">
+          <option value="">Any Verification Status</option>
+          <option value="verified" ${filters.verification_status === "verified" ? "selected" : ""}>Verified</option>
+          <option value="community_submitted" ${filters.verification_status === "community_submitted" ? "selected" : ""}>Community Submitted</option>
+          <option value="under_review" ${filters.verification_status === "under_review" ? "selected" : ""}>Under Review</option>
+          <option value="disputed" ${filters.verification_status === "disputed" ? "selected" : ""}>Disputed</option>
+          <option value="corrected" ${filters.verification_status === "corrected" ? "selected" : ""}>Corrected</option>
+        </select>
+        <select class="select" id="map-ptype" aria-label="Filter by media type">
+          <option value="">All Media Types</option>
+          <option value="text" ${filters.post_type === "text" ? "selected" : ""}>Text</option>
+          <option value="photo" ${filters.post_type === "photo" ? "selected" : ""}>Photo</option>
+          <option value="video" ${filters.post_type === "video" ? "selected" : ""}>Video</option>
         </select>
       </div>
     </div>
@@ -61,11 +110,15 @@ export async function renderPrismMapPage(container, state) {
     filters.category_id = container.querySelector("#map-cat").value;
     filters.location_id = container.querySelector("#map-loc").value;
     filters.hours = container.querySelector("#map-hours").value;
+    filters.verification_status = container.querySelector("#map-verif").value;
+    filters.post_type = container.querySelector("#map-ptype").value;
     renderPrismMapPage(container, state);
   };
   container.querySelector("#map-cat").onchange = applyAndReload;
   container.querySelector("#map-loc").onchange = applyAndReload;
   container.querySelector("#map-hours").onchange = applyAndReload;
+  container.querySelector("#map-verif").onchange = applyAndReload;
+  container.querySelector("#map-ptype").onchange = applyAndReload;
   container.querySelector("#map-q").addEventListener("keydown", (e) => { if (e.key === "Enter") applyAndReload(); });
   container.querySelector("#map-reg-mmr").onclick = () => { filters.region = "mmr"; renderPrismMapPage(container, state); };
   container.querySelector("#map-reg-global").onclick = () => { filters.region = "global"; renderPrismMapPage(container, state); };
@@ -76,13 +129,23 @@ export async function renderPrismMapPage(container, state) {
   if (filters.location_id) params.set("location_id", filters.location_id);
   if (filters.q) params.set("q", filters.q);
   if (filters.hours) params.set("hours", filters.hours);
+  if (filters.verification_status) params.set("verification_status", filters.verification_status);
+  if (filters.post_type) params.set("post_type", filters.post_type);
 
-  const res = await apiFetch(`/api/map/posts?${params.toString()}`);
-  const posts = res.posts || [];
   const stageWrap = container.querySelector("#map-stage-wrap");
   const previewBox = container.querySelector("#map-preview-card");
 
+  let posts = [];
+  try {
+    const res = await apiFetch(`/api/map/posts?${params.toString()}`);
+    posts = res.posts || [];
+  } catch (err) {
+    stageWrap.innerHTML = `<div class="card text-danger">${esc(err.message)}</div>`;
+    return;
+  }
+
   if (filters.view === "list") {
+    previewBox.innerHTML = "";
     stageWrap.innerHTML = posts.length
       ? posts.map((p) => renderPostCard(p, state)).join("")
       : `<div class="card text-sm text-muted">No reports match these map filters.</div>`;
@@ -90,21 +153,10 @@ export async function renderPrismMapPage(container, state) {
     return;
   }
 
-  // Coordinate projection bounds: Mumbai & Palghar District vs Global
+  // Coordinate bounds: Mumbai & Palghar District vs Global
   const bounds = filters.region === "mmr"
     ? { minLat: 18.88, maxLat: 20.22, minLng: 72.62, maxLng: 73.45 }
     : { minLat: -55, maxLat: 68, minLng: -130, maxLng: 155 };
-
-  const project = (lat, lng) => {
-    const x = ((lng - bounds.minLng) / (bounds.maxLng - bounds.minLng)) * 780 + 60;
-    const y = 400 - ((lat - bounds.minLat) / (bounds.maxLat - bounds.minLat)) * 340 - 30;
-    return { x: Math.max(24, Math.min(876, x)), y: Math.max(24, Math.min(406, y)) };
-  };
-
-  // Reference landmarks for Mumbai & Palghar District
-  const landmarks = filters.region === "mmr"
-    ? state.locations.filter((l) => l.is_primary_coverage && l.latitude && l.longitude)
-    : state.locations.filter((l) => l.latitude && l.longitude && !l.parent_id);
 
   const visiblePosts = posts.filter((p) => {
     const lat = p.location?.latitude;
@@ -115,78 +167,6 @@ export async function renderPrismMapPage(container, state) {
     }
     return true;
   });
-
-  // Offset duplicate pin coordinates slightly in a small spiral so overlapping reports remain individually clickable
-  const seenCoord = {};
-  const pinsSvg = visiblePosts.map((p) => {
-    const base = project(p.location.latitude, p.location.longitude);
-    const key = `${Math.round(base.x / 6)}:${Math.round(base.y / 6)}`;
-    const idx = (seenCoord[key] = (seenCoord[key] || 0) + 1) - 1;
-    const angle = idx * 1.4;
-    const px = base.x + Math.cos(angle) * (idx * 9);
-    const py = base.y + Math.sin(angle) * (idx * 9);
-    const color = p.category?.color || "#2563eb";
-    const shape = p.is_breaking
-      ? `<polygon points="${px},${py - 13} ${px + 11},${py + 8} ${px - 11},${py + 8}" fill="#dc2626" stroke="#fff" stroke-width="2"/>`
-      : p.verification_status === "verified"
-      ? `<rect x="${px - 8}" y="${py - 8}" width="16" height="16" rx="4" fill="${esc(color)}" stroke="#fff" stroke-width="2"/>`
-      : `<circle cx="${px}" cy="${py}" r="9" fill="${esc(color)}" stroke="#fff" stroke-width="2"/>`;
-    return `
-      <g class="map-pin-group" data-map-post="${esc(p.id)}">
-        ${shape}
-        <title>${esc(p.caption)} (${esc(p.location.label)})</title>
-      </g>
-    `;
-  }).join("");
-
-  const landmarksSvg = landmarks.map((l) => {
-    const pt = project(l.latitude, l.longitude);
-    return `
-      <g opacity="0.72">
-        <circle cx="${pt.x}" cy="${pt.y}" r="2.5" fill="var(--text-muted)" />
-        <text x="${pt.x + 5}" y="${pt.y + 3}" font-size="10" font-weight="600" fill="var(--text-secondary)">${esc(l.name.replace(", Mumbai", ""))}</text>
-      </g>
-    `;
-  }).join("");
-
-  stageWrap.innerHTML = `
-    <div class="prism-map-stage">
-      <svg class="prism-map-svg" viewBox="0 0 900 430" id="prism-map-svg">
-        <defs>
-          <pattern id="mapGrid" width="45" height="45" patternUnits="userSpaceOnUse">
-            <path d="M 45 0 L 0 0 0 45" fill="none" stroke="var(--border-color)" stroke-width="0.7" opacity="0.6"/>
-          </pattern>
-        </defs>
-        <rect width="900" height="430" fill="url(#mapGrid)" />
-        ${filters.region === "mmr" ? `<path d="M 0,430 L 0,0 L 235,0 C 225,110 210,205 245,305 C 265,360 225,405 190,430 Z" fill="rgba(37, 99, 235, 0.08)" />` : ""}
-        <g id="map-viewport">
-          ${landmarksSvg}
-          ${pinsSvg}
-        </g>
-      </svg>
-      <div class="map-controls">
-        <button class="btn btn-outline btn-xs" id="map-nearby-btn" style="background:var(--bg-surface);">Nearby Reports</button>
-      </div>
-      <div class="map-legend">
-        <strong>${visiblePosts.length} mapped reports</strong> &middot; Circle: Community &middot; Square: Verified &middot; Triangle: Breaking
-      </div>
-    </div>
-  `;
-
-  stageWrap.querySelector("#map-nearby-btn").onclick = () => {
-    if (!navigator.geolocation) return showToast("Geolocation not supported.", "error");
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const near = await apiFetch(`/api/locations/nearest?lat=${pos.coords.latitude}&lng=${pos.coords.longitude}`);
-        if (near.nearest) {
-          filters.location_id = near.nearest.id;
-          showToast(`Showing reports near ${near.nearest.name}`, "success");
-          renderPrismMapPage(container, state);
-        }
-      },
-      () => showToast("Location permission denied.", "error")
-    );
-  };
 
   const showPreview = (post) => {
     previewBox.innerHTML = `
@@ -210,14 +190,228 @@ export async function renderPrismMapPage(container, state) {
     previewBox.querySelector("#map-open-full").onclick = () => openCommentsModal(post.id, state, () => renderPrismMapPage(container, state));
   };
 
-  stageWrap.querySelectorAll("[data-map-post]").forEach((pin) => {
-    pin.onclick = () => {
-      const p = visiblePosts.find((x) => x.id === pin.dataset.mapPost);
-      if (p) showPreview(p);
+  const bindNearbyButton = () => {
+    const nearbyBtn = stageWrap.querySelector("#map-nearby-btn");
+    if (!nearbyBtn) return;
+    nearbyBtn.onclick = () => {
+      if (!navigator.geolocation) return showToast("Geolocation not supported.", "error");
+      navigator.geolocation.getCurrentPosition(
+        async (pos) => {
+          try {
+            const near = await apiFetch(`/api/locations/nearest?lat=${pos.coords.latitude}&lng=${pos.coords.longitude}`);
+            if (near.nearest) {
+              filters.location_id = near.nearest.id;
+              showToast(`Showing reports near ${near.nearest.name}`, "success");
+              renderPrismMapPage(container, state);
+            }
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        },
+        () => showToast("Location permission denied.", "error")
+      );
     };
-  });
-  if (visiblePosts.length && !previewBox.innerHTML) {
+  };
+
+  const renderSvgFallback = (fallbackReason = "") => {
+    _destroyLeafletMap(state);
+    const project = (lat, lng) => {
+      const x = ((lng - bounds.minLng) / (bounds.maxLng - bounds.minLng)) * 780 + 60;
+      const y = 400 - ((lat - bounds.minLat) / (bounds.maxLat - bounds.minLat)) * 340 - 30;
+      return { x: Math.max(24, Math.min(876, x)), y: Math.max(24, Math.min(406, y)) };
+    };
+
+    const landmarks = filters.region === "mmr"
+      ? state.locations.filter((l) => l.is_primary_coverage && l.latitude && l.longitude)
+      : state.locations.filter((l) => l.latitude && l.longitude && !l.parent_id);
+
+    const seenCoord = {};
+    const pinsSvg = visiblePosts.map((p) => {
+      const base = project(p.location.latitude, p.location.longitude);
+      const key = `${Math.round(base.x / 6)}:${Math.round(base.y / 6)}`;
+      const idx = (seenCoord[key] = (seenCoord[key] || 0) + 1) - 1;
+      const angle = idx * 1.4;
+      const px = base.x + Math.cos(angle) * (idx * 9);
+      const py = base.y + Math.sin(angle) * (idx * 9);
+      const color = p.category?.color || "#2563eb";
+      const shape = p.is_breaking
+        ? `<polygon points="${px},${py - 13} ${px + 11},${py + 8} ${px - 11},${py + 8}" fill="#dc2626" stroke="#fff" stroke-width="2"/>`
+        : p.verification_status === "verified"
+        ? `<rect x="${px - 8}" y="${py - 8}" width="16" height="16" rx="4" fill="${esc(color)}" stroke="#fff" stroke-width="2"/>`
+        : `<circle cx="${px}" cy="${py}" r="9" fill="${esc(color)}" stroke="#fff" stroke-width="2"/>`;
+      return `
+        <g class="map-pin-group" data-map-post="${esc(p.id)}">
+          ${shape}
+          <title>${esc(p.caption)} (${esc(p.location.label)})</title>
+        </g>
+      `;
+    }).join("");
+
+    const landmarksSvg = landmarks.map((l) => {
+      const pt = project(l.latitude, l.longitude);
+      return `
+        <g opacity="0.72">
+          <circle cx="${pt.x}" cy="${pt.y}" r="2.5" fill="var(--text-muted)" />
+          <text x="${pt.x + 5}" y="${pt.y + 3}" font-size="10" font-weight="600" fill="var(--text-secondary)">${esc(l.name.replace(", Mumbai", ""))}</text>
+        </g>
+      `;
+    }).join("");
+
+    stageWrap.innerHTML = `
+      <div class="prism-map-stage" data-map-engine="svg-fallback">
+        <svg class="prism-map-svg" viewBox="0 0 900 430" id="prism-map-svg" role="img" aria-label="Prism Map offline schematic view">
+          <defs>
+            <pattern id="mapGrid" width="45" height="45" patternUnits="userSpaceOnUse">
+              <path d="M 45 0 L 0 0 0 45" fill="none" stroke="var(--border-color)" stroke-width="0.7" opacity="0.6"/>
+            </pattern>
+          </defs>
+          <rect width="900" height="430" fill="url(#mapGrid)" />
+          ${filters.region === "mmr" ? `<path d="M 0,430 L 0,0 L 235,0 C 225,110 210,205 245,305 C 265,360 225,405 190,430 Z" fill="rgba(37, 99, 235, 0.08)" />` : ""}
+          <g id="map-viewport">
+            ${landmarksSvg}
+            ${pinsSvg}
+          </g>
+        </svg>
+        <div class="map-controls">
+          <button class="btn btn-outline btn-xs" id="map-nearby-btn" style="background:var(--bg-surface);">Nearby Reports</button>
+        </div>
+        <div class="map-legend">
+          <strong>${visiblePosts.length} mapped reports</strong> &middot; Circle: Community &middot; Square: Verified &middot; Triangle: Breaking${fallbackReason ? ` &middot; <span class="text-muted">${esc(fallbackReason)}</span>` : ""}
+        </div>
+      </div>
+    `;
+
+    bindNearbyButton();
+    stageWrap.querySelectorAll("[data-map-post]").forEach((pin) => {
+      pin.onclick = () => {
+        const p = visiblePosts.find((x) => x.id === pin.dataset.mapPost);
+        if (p) showPreview(p);
+      };
+    });
+  };
+
+  const renderLeafletOsmMap = () => {
+    if (typeof window.L === "undefined") {
+      renderSvgFallback("Schematic map view");
+      return;
+    }
+
+    stageWrap.innerHTML = `
+      <div class="prism-map-stage" data-map-engine="leaflet-osm">
+        <div id="prism-leaflet-map" class="prism-leaflet-canvas"></div>
+        <div class="map-controls">
+          <button class="btn btn-outline btn-xs" id="map-nearby-btn" style="background:var(--bg-surface);">Nearby Reports</button>
+        </div>
+        <div class="map-legend">
+          <strong>${visiblePosts.length} mapped reports</strong> &middot; Circle: Community &middot; Square: Verified &middot; Triangle: Breaking
+        </div>
+      </div>
+    `;
+
+    const mapEl = stageWrap.querySelector("#prism-leaflet-map");
+    let map;
+    try {
+      map = window.L.map(mapEl, { zoomControl: true, attributionControl: true });
+      state._leafletMap = map;
+    } catch {
+      renderSvgFallback("Map initialization fallback");
+      return;
+    }
+
+    const selectedLoc = filters.location_id
+      ? state.locations.find((l) => l.id === filters.location_id && l.latitude != null && l.longitude != null)
+      : null;
+
+    if (selectedLoc) {
+      map.setView([selectedLoc.latitude, selectedLoc.longitude], 13);
+    } else if (filters.region === "mmr") {
+      map.setView([19.48, 72.83], 10);
+    } else {
+      map.setView([20, 12], 2);
+    }
+
+    let tilesLoaded = 0;
+    let tileErrors = 0;
+    let fallbackTriggered = false;
+
+    const tileLayer = window.L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors',
+    });
+
+    tileLayer.on("tileload", () => {
+      tilesLoaded += 1;
+    });
+
+    tileLayer.on("tileerror", () => {
+      tileErrors += 1;
+      if (!fallbackTriggered && tilesLoaded === 0 && tileErrors >= 2 && state._leafletMap === map) {
+        fallbackTriggered = true;
+        renderSvgFallback("OpenStreetMap tiles unavailable — schematic fallback active");
+      }
+    });
+
+    tileLayer.addTo(map);
+    bindNearbyButton();
+
+    const seenGeo = {};
+    visiblePosts.forEach((post) => {
+      const baseLat = Number(post.location.latitude);
+      const baseLng = Number(post.location.longitude);
+      const key = `${baseLat.toFixed(3)}:${baseLng.toFixed(3)}`;
+      const idx = (seenGeo[key] = (seenGeo[key] || 0) + 1) - 1;
+      const angle = idx * 1.4;
+      const spread = idx === 0 ? 0 : 0.0022 * Math.ceil(idx / 2);
+      const lat = baseLat + Math.sin(angle) * spread;
+      const lng = baseLng + Math.cos(angle) * spread;
+
+      const icon = window.L.divIcon({
+        className: "prism-map-divicon",
+        html: _buildMapMarkerSvg(post),
+        iconSize: [24, 24],
+        iconAnchor: [12, 12],
+        popupAnchor: [0, -10],
+      });
+
+      const marker = window.L.marker([lat, lng], {
+        icon,
+        title: `${post.caption} (${post.location.label})`,
+        alt: post.caption,
+      }).addTo(map);
+
+      const popupHtml = `
+        <div class="prism-map-popup">
+          <div class="flex-center flex-wrap" style="gap:0.25rem;">
+            ${verificationBadgeHtml(post.verification_status)}
+            <span class="badge badge-loc">${esc(post.location.label)}</span>
+          </div>
+          <h4>${esc(post.caption)}</h4>
+          <p>${esc((post.description || "").slice(0, 140))}</p>
+          <div class="flex-between" style="gap:0.4rem;">
+            <span class="text-xs text-muted">${post.is_anonymous ? "Anonymous" : `@${esc(post.author.username)}`}</span>
+            <button type="button" class="btn btn-primary btn-xs" data-popup-open="${esc(post.id)}">Open Post</button>
+          </div>
+        </div>
+      `;
+
+      marker.bindPopup(popupHtml);
+      marker.on("click", () => showPreview(post));
+      marker.on("popupopen", (ev) => {
+        const popupEl = ev.popup && ev.popup.getElement ? ev.popup.getElement() : null;
+        const openBtn = popupEl ? popupEl.querySelector("[data-popup-open]") : null;
+        if (openBtn) {
+          openBtn.onclick = () => openCommentsModal(post.id, state, () => renderPrismMapPage(container, state));
+        }
+      });
+    });
+  };
+
+  renderLeafletOsmMap();
+
+  if (visiblePosts.length) {
     showPreview(visiblePosts[0]);
+  } else {
+    previewBox.innerHTML = `<div class="card text-sm text-muted">No mapped reports match the selected filters.</div>`;
   }
 }
 
