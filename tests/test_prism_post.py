@@ -3805,7 +3805,7 @@ Promise.all([runCase(false), runCase(true)])
 
         self.assertIn("closeModal()", app_js)
         self.assertIn("closeLightbox()", app_js)
-        self.assertIn('if (["groups", "civic", "events"].includes(section)) return "communities";', app_js)
+        self.assertIn('if (["groups", "civic", "events", "polls"].includes(section)) return "communities";', app_js)
         self.assertIn('if (section === "pulse") return "explore";', app_js)
         self.assertIn("renderCommunitiesPage", app_js)
         self.assertIn('id="home-location-select"', pages_js)
@@ -4215,6 +4215,321 @@ Promise.all([runCase(false), runCase(true)])
         self.assertIn("Moderator Queue", pages_js)
         self.assertIn("Admin Console", pages_js)
         self.assertNotIn('apiFetch("/api/admin/backups"),', pages_js)
+
+    def test_29_stage2_task5_pillar_follow_and_moderator_user_security(self):
+        # Fix 1: Parent-category follows propagate to descendant posts in feeds and notifications without duplicates
+        # Create a 3rd-level nested child under cat-weather (Incidents -> Weather -> Monsoon Flood Watch)
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        nested_res = self.client.post(
+            "/api/admin/categories",
+            json={"name": "Monsoon Flood Watch", "parent_id": "cat-weather", "description": "Nested monsoon flood updates"},
+        )
+        self.assertIn(nested_res.status_code, (201, 409))
+        nested_cat_id = nested_res.json()["category"]["id"] if nested_res.status_code == 201 else "cat-monsoon-flood-watch"
+
+        # Register 3 distinct users: parent_only, parent_and_child, post_author
+        for uname, email in [
+            ("pillar_fol_only", "pillar_fol_only@example.com"),
+            ("pillar_and_child", "pillar_and_child@example.com"),
+            ("pillar_author", "pillar_author@example.com"),
+        ]:
+            self.client.post(
+                "/api/auth/register",
+                json={"username": uname, "email": email, "password": "Password!123", "display_name": uname},
+            )
+
+        # User 1 follows parent pillar only (cat-pillar-incidents)
+        self.client.post("/api/auth/login", json={"identifier": "pillar_fol_only", "password": "Password!123"})
+        self.assertEqual(self.client.post("/api/categories/cat-pillar-incidents/follow").status_code, 200)
+
+        # User 2 follows BOTH parent pillar (cat-pillar-incidents) AND nested child
+        self.client.post("/api/auth/login", json={"identifier": "pillar_and_child", "password": "Password!123"})
+        self.assertEqual(self.client.post("/api/categories/cat-pillar-incidents/follow").status_code, 200)
+        self.assertEqual(self.client.post(f"/api/categories/{nested_cat_id}/follow").status_code, 200)
+
+        # Author creates two baseline posts in non-primary locations at nearly the same time:
+        # one outside Incidents and one in nested child category (under Incidents -> Weather -> nested)
+        self.client.post("/api/auth/login", json={"identifier": "pillar_author", "password": "Password!123"})
+        other_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Unfollowed control topic post Pune",
+                "description": "Control post for for_you ordering",
+                "category_id": "cat-other",
+                "location_id": "loc-pune",
+            },
+        )
+        self.assertEqual(other_post.status_code, 201)
+        other_pid = other_post.json()["post"]["id"]
+
+        nested_post = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Monsoon waterlogging alert nested incident",
+                "description": "Deep descendant category report",
+                "category_id": nested_cat_id,
+                "location_id": "loc-pune",
+            },
+        )
+        self.assertEqual(nested_post.status_code, 201)
+        nested_pid = nested_post.json()["post"]["id"]
+
+        # Verify parent-only follower gets notification and for_you boost for nested descendant post
+        self.client.post("/api/auth/login", json={"identifier": "pillar_fol_only", "password": "Password!123"})
+        n_only = self.client.get("/api/notifications").json()["notifications"]
+        cat_notifs_only = [n for n in n_only if n.get("post_id") == nested_pid and n.get("type") == "category_update"]
+        self.assertEqual(len(cat_notifs_only), 1)
+
+        fy_posts = self.client.get("/api/posts?feed=for_you&location_id=loc-pune&limit=50").json()["posts"]
+        ids_order = [p["id"] for p in fy_posts]
+        self.assertIn(nested_pid, ids_order)
+        self.assertIn(other_pid, ids_order)
+        self.assertLess(ids_order.index(nested_pid), ids_order.index(other_pid))
+
+        # Verify user following both parent + child receives EXACTLY ONE notification (no duplicates)
+        self.client.post("/api/auth/login", json={"identifier": "pillar_and_child", "password": "Password!123"})
+        n_both = self.client.get("/api/notifications").json()["notifications"]
+        cat_notifs_both = [n for n in n_both if n.get("post_id") == nested_pid and n.get("type") == "category_update"]
+        self.assertEqual(len(cat_notifs_both), 1)
+
+        # Fix 2: Moderators receive 403 on user listing/management endpoints; admins keep full access
+        target_uid = self.client.get("/api/users/pillar_author").json()["profile"]["id"]
+        self.client.post("/api/auth/login", json={"identifier": "palghar_desk", "password": "PrismAdmin!2026"})
+        self.assertEqual(self.client.get("/api/admin/users").status_code, 403)
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/suspend", json={"suspended": True}).status_code, 403)
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/ban", json={"banned": True}).status_code, 403)
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/badge", json={"verified_badge": True}).status_code, 403)
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/badges", json={"badge_code": "trusted_contributor"}).status_code, 403)
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/role", json={"role": "moderator"}).status_code, 403)
+
+        # Ensure other moderator-accessible endpoints do not leak user emails
+        mod_overview_txt = self.client.get("/api/admin/overview").text
+        mod_posts_txt = self.client.get("/api/admin/posts").text
+        self.assertNotIn("pillar_author@example.com", mod_overview_txt)
+        self.assertNotIn("pillar_author@example.com", mod_posts_txt)
+
+        # Admin retains full access to /api/admin/users and user management endpoints
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        adm_users = self.client.get("/api/admin/users")
+        self.assertEqual(adm_users.status_code, 200)
+        self.assertTrue(any(u["username"] == "pillar_author" and u["email"] == "pillar_author@example.com" for u in adm_users.json()["users"]))
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/suspend", json={"suspended": True, "reason": "Audit test"}).status_code, 200)
+        self.assertEqual(self.client.post(f"/api/admin/users/{target_uid}/suspend", json={"suspended": False, "reason": "Restore"}).status_code, 200)
+
+    def test_30_stage2_task5_frontend_navigation_presets_and_story_modal(self):
+        import subprocess
+
+        root = Path(__file__).resolve().parent.parent
+        pages_js = root / "static" / "js" / "pages.js"
+        eco_js = root / "static" / "js" / "pages_ecosystem.js"
+        comp_js = root / "static" / "js" / "components.js"
+        app_js = root / "static" / "js" / "app.js"
+
+        # No native prompt() remains anywhere in frontend JS modules
+        for jsf in (root / "static" / "js").glob("*.js"):
+            txt = jsf.read_text(encoding="utf-8")
+            self.assertNotRegex(txt, r"\bprompt\s*\(", f"Native prompt() should not remain in {jsf.name}")
+
+        # app.js routes #polls cleanly under communities navigation
+        app_txt = app_js.read_text(encoding="utf-8")
+        self.assertIn('"polls"', app_txt)
+        self.assertIn('renderCommunitiesPage(container, state, "polls", null)', app_txt)
+
+        js_driver = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const compCode = fs.readFileSync(process.argv[1], "utf8")
+  .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];\s*/g, "")
+  .replace(/export\s+const\s+/g, "const ")
+  .replace(/export\s+async\s+function/g, "async function")
+  .replace(/export\s+function/g, "function");
+
+const pagesCode = fs.readFileSync(process.argv[2], "utf8")
+  .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];\s*/g, "")
+  .replace(/export\s+async\s+function/g, "async function")
+  .replace(/export\s+function/g, "function");
+
+const ecoCode = fs.readFileSync(process.argv[3], "utf8")
+  .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"][^'"]+['"];\s*/g, "")
+  .replace(/export\s+async\s+function/g, "async function")
+  .replace(/export\s+function/g, "function");
+
+function makeEl(id) {
+  return {
+    id: id || "",
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    isConnected: true,
+    offsetParent: {},
+    tabIndex: -1,
+    _attrs: {},
+    classList: {
+      _set: new Set(["hidden"]),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      toggle(c, f) { if (f === undefined) { this._set.has(c) ? this._set.delete(c) : this._set.add(c); } else if (f) { this._set.add(c); } else { this._set.delete(c); } },
+      contains(c) { return this._set.has(c); },
+    },
+    dataset: {},
+    style: {},
+    onclick: null,
+    onchange: null,
+    onsubmit: null,
+    focus() {},
+    setAttribute(k, v) { this._attrs[k] = String(v); },
+    getAttribute(k) { return this._attrs[k] || null; },
+    removeAttribute(k) { delete this._attrs[k]; },
+    addEventListener() {},
+    insertAdjacentHTML() {},
+    querySelector(sel) {
+      if (sel === ".modal-box") return modalBox;
+      if (!this._children) this._children = {};
+      return (this._children[sel] = this._children[sel] || makeEl(sel));
+    },
+    querySelectorAll() { return []; },
+  };
+}
+
+const modalRoot = makeEl("modal-root");
+const lightboxRoot = makeEl("lightbox-root");
+const modalBox = makeEl("modal-box");
+let aiAskRequests = [];
+const docListeners = {};
+
+const categories = [
+  { id: "cat-pillar-news", name: "News", slug: "news", parent_id: null, display_order: 1 },
+  { id: "cat-pillar-incidents", name: "Incidents", slug: "incidents", parent_id: null, display_order: 2 },
+  { id: "cat-pillar-events", name: "Events", slug: "events", parent_id: null, display_order: 3 },
+  { id: "cat-pillar-civic-issues", name: "Civic Issues", slug: "civic-issues", parent_id: null, display_order: 4 },
+  { id: "cat-pillar-general", name: "General Updates", slug: "general-updates", parent_id: null, display_order: 5 },
+  { id: "cat-sports", name: "Sports", slug: "sports", parent_id: "cat-pillar-news", display_order: 10 },
+  { id: "cat-safety", name: "Public Safety", slug: "public-safety", parent_id: "cat-pillar-incidents", display_order: 20 },
+  { id: "cat-weather", name: "Weather & Natural Disasters", slug: "weather-natural-disasters", parent_id: "cat-pillar-incidents", display_order: 25 },
+  { id: "cat-traffic", name: "Traffic & Transport", slug: "traffic-transport", parent_id: "cat-pillar-civic-issues", display_order: 40 },
+  { id: "cat-issues", name: "Public Issues", slug: "public-issues", parent_id: "cat-pillar-civic-issues", display_order: 45 },
+];
+
+function HTMLElement() {}
+modalBox.focus = () => {};
+
+const sandbox = {
+  console, Math, Number, String, Boolean, Object, Array, Set, Map, JSON, Date, URLSearchParams, HTMLElement,
+  navigator: {},
+  requestAnimationFrame: (fn) => fn(),
+  esc: (v) => String(v ?? ""),
+  timeAgo: () => "1m",
+  uploadWithProgress: async () => ({}),
+  showToast: () => {},
+  localStorage: { setItem() {}, getItem() { return null; } },
+  window: { location: { hash: "#home", origin: "http://localhost" } },
+  document: {
+    activeElement: null,
+    addEventListener(ev, fn) { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+    removeEventListener(ev, fn) { if (docListeners[ev]) docListeners[ev] = docListeners[ev].filter((f) => f !== fn); },
+    getElementById(id) {
+      if (id === "modal-root") return modalRoot;
+      if (id === "lightbox-root") return lightboxRoot;
+      return null;
+    },
+  },
+  apiFetch: async (url, opts) => {
+    if (url.startsWith("/api/posts")) return { posts: [], has_more: false, total: 0 };
+    if (url.startsWith("/api/users/search")) return { users: [] };
+    if (url.startsWith("/api/search/all")) return { stories: [], civic_issues: [], groups: [], events: [] };
+    if (url === "/api/events") return { events: [], my_events: [] };
+    if (url === "/api/polls") return { polls: [] };
+    if (url === "/api/stories/st-1") {
+      return { story: { id: "st-1", title: "Monsoon Alert", summary: "Summary", location_name: "Mumbai", category_name: "Weather", category_color: "#0d9488", status: "developing", is_following: false, is_saved: false }, updates: [] };
+    }
+    if (url === "/api/stories/st-1/ai-ask") {
+      aiAskRequests.push(opts.body);
+      return { provider: "extractive_local", answer: "Verified local updates confirm drainage clearing.", citations: [{ id: "u1" }] };
+    }
+    return {};
+  },
+};
+
+vm.createContext(sandbox);
+vm.runInContext(compCode, sandbox);
+vm.runInContext(pagesCode, sandbox);
+vm.runInContext(ecoCode, sandbox);
+
+(async () => {
+  const state = {
+    user: null,
+    categories,
+    locations: [{ id: "loc-mumbai", name: "Mumbai", country: "India", state: "Maharashtra", district: "Mumbai" }],
+    selectedLocationId: "loc-mumbai",
+    homeFeed: "for_you",
+    homeCategoryId: "",
+    searchFilters: { feed: "latest" },
+  };
+
+  // Fix 4: Homepage topic chips contain ONLY parent pillars
+  const homeContainer = makeEl("home");
+  await sandbox.renderHomePage(homeContainer, state, async () => {});
+  const chipIds = [...homeContainer.innerHTML.matchAll(/data-home-cat="([^"]*)"/g)].map((m) => m[1]).filter(Boolean);
+  assert.deepStrictEqual(chipIds, ["cat-pillar-news", "cat-pillar-incidents", "cat-pillar-events", "cat-pillar-civic-issues", "cat-pillar-general"]);
+
+  // Fix 5: Incidents search presets include both Weather and Public Safety; Civic Issues includes Traffic and Public Issues
+  const searchContainer = makeEl("search");
+  await sandbox.renderSearchPage(searchContainer, state);
+  const sfCat = searchContainer._children["#sf-cat"];
+  const sfSubcat = searchContainer._children["#sf-subcat"];
+  sfCat.value = "cat-pillar-incidents";
+  sfCat.onchange();
+  assert.ok(sfSubcat.innerHTML.includes('value="heavy_rain"'), "Expected Weather preset for Incidents pillar");
+  assert.ok(sfSubcat.innerHTML.includes('value="emergency_alert"'), "Expected Public Safety preset for Incidents pillar");
+  sfCat.value = "cat-pillar-civic-issues";
+  sfCat.onchange();
+  assert.ok(sfSubcat.innerHTML.includes('value="highway_delay"'), "Expected Traffic preset for Civic Issues pillar");
+  assert.ok(sfSubcat.innerHTML.includes('value="damaged_roads"'), "Expected Public Issues preset for Civic Issues pillar");
+
+  // Fix 3: #events always opens Events Around You even after visiting Polls; #polls & #communities/polls open Polls
+  const commContainer = makeEl("comm");
+  await sandbox.renderCommunitiesPage(commContainer, state, "polls", null);
+  assert.strictEqual(state.epTab, "polls");
+  assert.ok(commContainer._children["#communities-subview"]._children["#ep-body"].innerHTML.includes("Community Polls"));
+
+  await sandbox.renderCommunitiesPage(commContainer, state, "events", null);
+  assert.strictEqual(state.epTab, "events");
+  assert.ok(commContainer._children["#communities-subview"]._children["#ep-body"].innerHTML.includes("Events Around You"));
+
+  // Fix 6: Ask Story uses accessible openModal form instead of prompt() and sends valid question to API
+  const stContainer = makeEl("stories");
+  await sandbox.renderLiveStoriesPage(stContainer, state, "st-1");
+  stContainer._children["#st-ai-ask-btn"].onclick();
+  assert.ok(!modalRoot.classList.contains("hidden"), "Ask modal should be open");
+  assert.strictEqual(modalRoot.getAttribute("aria-modal"), "true");
+  assert.ok(modalRoot.innerHTML.includes('id="st-ask-form"'));
+  assert.ok(modalRoot.innerHTML.includes('id="st-ask-question"'));
+  // Empty input rejected safely without API call
+  modalBox._children["#st-ask-question"].value = "   ";
+  await modalBox._children["#st-ask-form"].onsubmit({ preventDefault() {} });
+  assert.strictEqual(aiAskRequests.length, 0);
+  // Valid input calls /api/stories/st-1/ai-ask and closes modal
+  modalBox._children["#st-ask-question"].value = "What are officials doing?";
+  await modalBox._children["#st-ask-form"].onsubmit({ preventDefault() {} });
+  assert.strictEqual(aiAskRequests.length, 1);
+  assert.strictEqual(aiAskRequests[0].question, "What are officials doing?");
+  assert.ok(modalRoot.classList.contains("hidden"), "Ask modal should close on submit");
+  assert.ok(stContainer._children["#st-ai-output"].innerHTML.includes("Verified local updates confirm drainage clearing."));
+
+  console.log("TASK5_FRONTEND_HARNESS_OK");
+})();
+"""
+        proc = subprocess.run(
+            ["node", "-e", js_driver, str(comp_js), str(pages_js), str(eco_js)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"Task 5 JS harness failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("TASK5_FRONTEND_HARNESS_OK", proc.stdout)
 
 
 if __name__ == "__main__":

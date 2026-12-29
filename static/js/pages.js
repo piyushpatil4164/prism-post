@@ -231,6 +231,7 @@ export async function renderHomePage(container, state, refreshShell) {
     { id: "trending", label: "Trending" },
   ];
   const activeFeed = state.homeFeed || "for_you";
+  const topPillars = (state.categories || []).filter((c) => !c.parent_id);
 
   container.innerHTML = `
     <div class="home-feed-header">
@@ -253,7 +254,7 @@ export async function renderHomePage(container, state, refreshShell) {
 
     <div class="chip-cloud home-topics-row mb-3">
       <span class="chip ${!state.homeCategoryId ? "active" : ""}" data-home-cat="">All Topics</span>
-      ${state.categories.slice(0, 6).map((c) => `
+      ${topPillars.map((c) => `
         <span class="chip ${state.homeCategoryId === c.id ? "active" : ""}" data-home-cat="${esc(c.id)}">${esc(c.name)}</span>
       `).join("")}
     </div>
@@ -888,24 +889,27 @@ export async function renderSearchPage(container, state) {
 
   function syncSubcategoryOptions(selectedVal) {
     const parentCat = selCat.value;
-    const { collectDescendants } = splitCategoryHierarchy(state.categories || []);
+    const { byId, collectDescendants } = splitCategoryHierarchy(state.categories || []);
     const descCats = parentCat ? collectDescendants(parentCat) : childCats;
-    const presetList = parentCat
-      ? (SUBCATEGORY_PRESETS[parentCat] || (parentCat === "cat-pillar-civic-issues" ? [...SUBCATEGORY_PRESETS["cat-issues"], ...SUBCATEGORY_PRESETS["cat-traffic"]] : []))
-      : [...SUBCATEGORY_PRESETS["cat-issues"], ...SUBCATEGORY_PRESETS["cat-traffic"], ...SUBCATEGORY_PRESETS["cat-weather"]];
+    const selectedObj = parentCat ? byId.get(parentCat) : null;
+    const presetSources = parentCat
+      ? [selectedObj, ...descCats].filter(Boolean)
+      : (state.categories || []);
 
     const seen = new Set();
     const merged = [];
     for (const c of descCats) {
-      if (!seen.has(c.slug)) {
+      if (c.slug && !seen.has(c.slug)) {
         seen.add(c.slug);
         merged.push({ val: c.slug, label: c.name });
       }
     }
-    for (const p of presetList) {
-      if (!seen.has(p.val)) {
-        seen.add(p.val);
-        merged.push(p);
+    for (const srcCat of presetSources) {
+      for (const p of SUBCATEGORY_PRESETS[srcCat.id] || []) {
+        if (!seen.has(p.val)) {
+          seen.add(p.val);
+          merged.push(p);
+        }
       }
     }
     selSubcat.innerHTML = `<option value="">All Subcategories</option>` +

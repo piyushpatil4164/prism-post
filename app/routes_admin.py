@@ -104,7 +104,7 @@ async def admin_overview(request: Request):
 
 async def admin_list_users(request: Request):
     with db_session() as conn:
-        require_role(conn, request, {"moderator", "admin"})
+        require_role(conn, request, {"admin"})
         rows = conn.execute(
             """
             SELECT u.id, u.username, u.email, u.email_verified, u.is_suspended, u.is_banned, u.created_at,
@@ -127,7 +127,7 @@ async def admin_user_suspend(request: Request):
     suspend = bool(body.get("suspended", True))
     reason = str(body.get("reason", "")).strip()
     with db_session() as conn:
-        actor = require_role(conn, request, {"admin", "moderator"})
+        actor = require_role(conn, request, {"admin"})
         if target_id == actor["id"]:
             raise HTTPException(status_code=400, detail="Cannot suspend yourself.")
         conn.execute("UPDATE users SET is_suspended = ?, updated_at = ? WHERE id = ?", (int(suspend), utc_now_iso(), target_id))
