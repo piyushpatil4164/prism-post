@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS story_updates (
     body TEXT NOT NULL DEFAULT '',
     media_url TEXT NOT NULL DEFAULT '',
     media_type TEXT NOT NULL DEFAULT '',
-    verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+    verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
     is_removed INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );

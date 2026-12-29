@@ -205,7 +205,9 @@ def suggest_category(caption: str, description: str, categories: list[dict[str, 
         if score > best_score:
             best_score = score
             best_id = cat_id
-    matched = next((c for c in categories if c["id"] == best_id), None) or (categories[0] if categories else None)
+    matched = next((c for c in categories if c["id"] == best_id), None)
+    if not matched:
+        matched = next((c for c in categories if c.get("parent_id")), None) or (categories[0] if categories else None)
     return {
         "suggested_category_id": matched["id"] if matched else best_id,
         "suggested_category_name": matched["name"] if matched else "Other News",

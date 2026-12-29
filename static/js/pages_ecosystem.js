@@ -5,7 +5,9 @@ import {
   openAuthModal,
   openCommentsModal,
   openModal,
+  openAppealModal,
   openReportModal,
+  renderGroupedCategoryOptions,
   renderPostCard,
   showToast,
   verificationBadgeHtml,
@@ -34,6 +36,14 @@ function _buildMapMarkerSvg(post) {
     return `<svg viewBox="0 0 26 26" width="22" height="22" aria-hidden="true"><rect x="4" y="4" width="18" height="18" rx="4" fill="${color}" stroke="#ffffff" stroke-width="2.2"/></svg>`;
   }
   return `<svg viewBox="0 0 26 26" width="22" height="22" aria-hidden="true"><circle cx="13" cy="13" r="9" fill="${color}" stroke="#ffffff" stroke-width="2.2"/></svg>`;
+}
+
+function _mapCategoryOptions(categories, selectedId) {
+  if (typeof renderGroupedCategoryOptions === "function") {
+    return renderGroupedCategoryOptions(categories, selectedId, { includeAllLabel: "All Categories", includePillarOption: true });
+  }
+  return `<option value="">All Categories</option>` +
+    (categories || []).map((c) => `<option value="${esc(c.id)}" ${selectedId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("");
 }
 
 export async function renderPrismMapPage(container, state) {
@@ -68,8 +78,7 @@ export async function renderPrismMapPage(container, state) {
       <div class="grid-4">
         <input class="input" id="map-q" value="${esc(filters.q)}" placeholder="Search location or event..." aria-label="Search location or event" />
         <select class="select" id="map-cat" aria-label="Filter by category">
-          <option value="">All Categories</option>
-          ${state.categories.map((c) => `<option value="${esc(c.id)}" ${filters.category_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+          ${_mapCategoryOptions(state.categories || [], filters.category_id)}
         </select>
         <select class="select" id="map-loc" aria-label="Filter by area">
           <option value="">All Areas</option>
@@ -87,10 +96,11 @@ export async function renderPrismMapPage(container, state) {
         <select class="select" id="map-verif" aria-label="Filter by verification status">
           <option value="">Any Verification Status</option>
           <option value="verified" ${filters.verification_status === "verified" ? "selected" : ""}>Verified</option>
-          <option value="community_submitted" ${filters.verification_status === "community_submitted" ? "selected" : ""}>Community Submitted</option>
+          <option value="community_submitted" ${filters.verification_status === "community_submitted" ? "selected" : ""}>Pending Verification</option>
           <option value="under_review" ${filters.verification_status === "under_review" ? "selected" : ""}>Under Review</option>
           <option value="disputed" ${filters.verification_status === "disputed" ? "selected" : ""}>Disputed</option>
           <option value="corrected" ${filters.verification_status === "corrected" ? "selected" : ""}>Corrected</option>
+          <option value="false_misleading" ${filters.verification_status === "false_misleading" ? "selected" : ""}>False / Misleading</option>
         </select>
         <select class="select" id="map-ptype" aria-label="Filter by media type">
           <option value="">All Media Types</option>
@@ -685,7 +695,7 @@ export async function renderLiveStoriesPage(container, state, storyIdParam = nul
           <div class="form-group"><label class="form-label">Story Headline</label><input class="input" name="title" required maxlength="200" placeholder="e.g., Heavy Rainfall in Mumbai" /></div>
           <div class="form-group"><label class="form-label">Summary</label><textarea class="textarea" name="summary" required></textarea></div>
           <div class="grid-2">
-            <div class="form-group"><label class="form-label">Category</label><select class="select" name="category_id">${state.categories.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}</select></div>
+            <div class="form-group"><label class="form-label">Category</label><select class="select" name="category_id">${renderGroupedCategoryOptions(state.categories || [], "", { includePillarOption: false, fallbackCategoryId: "cat-traffic" })}</select></div>
             <div class="form-group"><label class="form-label">Location</label><select class="select" name="location_id">${state.locations.map((l) => `<option value="${esc(l.id)}">${esc(l.name)}</option>`).join("")}</select></div>
           </div>
           <button class="btn btn-primary" type="submit">Create Live Story</button>
@@ -1154,7 +1164,7 @@ export async function renderEventsAndPollsPage(container, state) {
         <form id="ne-form">
           <div class="form-group"><label class="form-label">Event Title</label><input class="input" name="title" value="${esc(existingEvt?.title || "")}" required maxlength="200" /></div>
           <div class="grid-2">
-            <div class="form-group"><label class="form-label">Category</label><select class="select" name="category_id">${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === (existingEvt?.category_id || "cat-events") ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></div>
+            <div class="form-group"><label class="form-label">Category</label><select class="select" name="category_id">${renderGroupedCategoryOptions(state.categories || [], existingEvt?.category_id || "cat-events", { includePillarOption: false, fallbackCategoryId: "cat-events" })}</select></div>
             <div class="form-group"><label class="form-label">Location</label><select class="select" name="location_id">${state.locations.map((l) => `<option value="${esc(l.id)}" ${l.id === existingEvt?.location_id ? "selected" : ""}>${esc(l.name)}</option>`).join("")}</select></div>
           </div>
           <div class="grid-2">
@@ -1205,7 +1215,10 @@ export async function renderEventsAndPollsPage(container, state) {
                   <div class="text-xs text-muted">${esc(me.location_label || me.location_name)} &middot; ${new Date(me.starts_at).toLocaleString()}</div>
                   ${me.moderation_notes ? `<div class="text-xs mt-1" style="color:var(--brand-violet);">Moderator note: ${esc(me.moderation_notes)}</div>` : ""}
                 </div>
-                ${["pending", "changes_requested"].includes(me.moderation_status) ? `<button class="btn btn-outline btn-xs" data-evt-edit="${esc(me.id)}">Edit &amp; Resubmit</button>` : ""}
+                <div class="flex gap-2">
+                  ${["pending", "changes_requested"].includes(me.moderation_status) ? `<button class="btn btn-outline btn-xs" data-evt-edit="${esc(me.id)}">Edit &amp; Resubmit</button>` : ""}
+                  ${["changes_requested", "rejected"].includes(me.moderation_status) ? `<button class="btn btn-ghost btn-xs" data-evt-appeal="${esc(me.id)}" data-evt-title="${esc(me.title)}">Appeal</button>` : ""}
+                </div>
               </div>
             </div>
           `).join("")}
@@ -1240,6 +1253,11 @@ export async function renderEventsAndPollsPage(container, state) {
       b.onclick = () => {
         const targetEvt = (evRes.my_events || []).find((x) => x.id === b.dataset.evtEdit);
         if (targetEvt) openEventFormModal(targetEvt);
+      };
+    });
+    body.querySelectorAll("[data-evt-appeal]").forEach((b) => {
+      b.onclick = () => {
+        openAppealModal("event", b.dataset.evtAppeal, b.dataset.evtTitle || "Event", state, () => renderEventsAndPollsPage(container, state));
       };
     });
     body.querySelectorAll("[data-evt-int]").forEach((b) => {

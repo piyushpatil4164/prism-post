@@ -38,7 +38,14 @@ HASHTAG_RE = re.compile(r"#([A-Za-z0-9_]{2,40})")
 _ISO_DATE_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?)?$"
 )
-VALID_VERIFICATION_STATUSES = {"community_submitted", "under_review", "verified", "disputed", "corrected"}
+VALID_VERIFICATION_STATUSES = {
+    "community_submitted",
+    "under_review",
+    "verified",
+    "disputed",
+    "corrected",
+    "false_misleading",
+}
 VALID_POST_TYPES = {"text", "image", "photo", "video"}
 
 
@@ -774,8 +781,15 @@ def recompute_reputation(conn: Any, user_id: str, persist: bool = True) -> dict[
         "SELECT COUNT(*) AS c FROM comments WHERE author_id = ? AND is_deleted = 0",
         (user_id,),
     ).fetchone()["c"]
+    false_misleading_posts = conn.execute(
+        "SELECT COUNT(*) AS c FROM posts WHERE author_id = ? AND verification_status = 'false_misleading' AND visibility <> 'removed'",
+        (user_id,),
+    ).fetchone()["c"]
 
-    score = verified_posts * 25 + accepted_ev * 15 + accepted_corr * 20 + min(comments, 50) * 2
+    score = max(
+        0,
+        verified_posts * 25 + accepted_ev * 15 + accepted_corr * 20 + min(comments, 50) * 2 - false_misleading_posts * 15,
+    )
     if persist:
         conn.execute(
             """
@@ -797,4 +811,5 @@ def recompute_reputation(conn: Any, user_id: str, persist: bool = True) -> dict[
         "accepted_evidence_count": accepted_ev,
         "accepted_corrections_count": accepted_corr,
         "constructive_comments_count": comments,
+        "false_misleading_posts_count": false_misleading_posts,
     }

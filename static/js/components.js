@@ -181,6 +181,100 @@ export function avatarHtml(user, sizeClass = "") {
   return `<div class="avatar ${sizeClass}">${esc(initials)}</div>`;
 }
 
+export const SUBCATEGORY_PRESETS = {
+  "cat-issues": [
+    { val: "damaged_roads", label: "Damaged Roads" },
+    { val: "water_supply", label: "Water Supply" },
+    { val: "electricity", label: "Electricity" },
+    { val: "garbage", label: "Garbage" },
+    { val: "drainage", label: "Drainage" },
+    { val: "streetlights", label: "Streetlights" },
+    { val: "infrastructure", label: "Public Infrastructure" },
+  ],
+  "cat-traffic": [
+    { val: "highway_delay", label: "Highway Delay" },
+    { val: "road_closure", label: "Road Closure" },
+    { val: "rail_transit", label: "Rail & Public Transit" },
+    { val: "accident", label: "Accident" },
+  ],
+  "cat-weather": [
+    { val: "heavy_rain", label: "Heavy Rainfall" },
+    { val: "flooding", label: "Flooding / Waterlogging" },
+    { val: "high_tide", label: "High Tide Advisory" },
+    { val: "storm_alert", label: "Storm Alert" },
+  ],
+  "cat-safety": [
+    { val: "emergency_alert", label: "Emergency Alert" },
+    { val: "hazard", label: "Public Hazard" },
+    { val: "civic_safety", label: "Neighborhood Safety" },
+  ],
+};
+
+export function splitCategoryHierarchy(categories = []) {
+  const active = categories.filter((c) => c && c.id);
+  const pillars = active.filter((c) => !c.parent_id);
+  const byId = new Map(active.map((c) => [c.id, c]));
+
+  const collectDescendants = (parentId, depth = 0, seen = new Set()) => {
+    const out = [];
+    for (const c of active) {
+      if (c.parent_id === parentId && !seen.has(c.id)) {
+        seen.add(c.id);
+        out.push({ ...c, depth });
+        out.push(...collectDescendants(c.id, depth + 1, seen));
+      }
+    }
+    return out;
+  };
+
+  const findRootPillarId = (catId) => {
+    let curr = byId.get(catId);
+    const seen = new Set();
+    while (curr && curr.parent_id && byId.has(curr.parent_id) && !seen.has(curr.id)) {
+      seen.add(curr.id);
+      curr = byId.get(curr.parent_id);
+    }
+    return curr ? curr.id : (pillars[0]?.id || "");
+  };
+
+  return { pillars, byId, collectDescendants, findRootPillarId };
+}
+
+export function renderGroupedCategoryOptions(categories = [], selectedId = "", { includeAllLabel = "", includePillarOption = true, fallbackCategoryId = "" } = {}) {
+  const { pillars, collectDescendants } = splitCategoryHierarchy(categories);
+  const resolvedSelected = selectedId || fallbackCategoryId || "";
+  let html = includeAllLabel ? `<option value="">${esc(includeAllLabel)}</option>` : "";
+  if (pillars.length === 0) {
+    return html + categories.map((c) => `<option value="${esc(c.id)}" ${c.id === resolvedSelected ? "selected" : ""}>${esc(c.name)}</option>`).join("");
+  }
+  for (const p of pillars) {
+    const kids = collectDescendants(p.id);
+    if (kids.length === 0) {
+      html += `<option value="${esc(p.id)}" ${p.id === resolvedSelected ? "selected" : ""}>${esc(p.name)}</option>`;
+      continue;
+    }
+    html += `<optgroup label="${esc(p.name)}">`;
+    if (includePillarOption) {
+      html += `<option value="${esc(p.id)}" ${p.id === resolvedSelected ? "selected" : ""}>All ${esc(p.name)}</option>`;
+    }
+    for (const ch of kids) {
+      const prefix = ch.depth > 0 ? "↳ ".repeat(Math.min(ch.depth, 2)) : "";
+      html += `<option value="${esc(ch.id)}" ${ch.id === resolvedSelected ? "selected" : ""}>${prefix}${esc(ch.name)}</option>`;
+    }
+    html += `</optgroup>`;
+  }
+  return html;
+}
+
+export function verificationLabelText(status) {
+  if (status === "verified") return "Verified";
+  if (status === "under_review") return "Under Review";
+  if (status === "disputed") return "Disputed";
+  if (status === "corrected") return "Corrected";
+  if (status === "false_misleading") return "False / Misleading";
+  return "Pending Verification";
+}
+
 export function verificationBadgeHtml(status) {
   if (status === "verified") {
     return `<span class="badge badge-verified" title="Reviewed and confirmed by Prism Post moderation">${ICONS.checkBadge} Verified</span>`;
@@ -194,7 +288,10 @@ export function verificationBadgeHtml(status) {
   if (status === "corrected") {
     return `<span class="badge badge-corrected" title="Updated with an approved community or editorial correction">Corrected</span>`;
   }
-  return `<span class="badge badge-community_submitted" title="Published by a community member; not independently verified">Community Submitted</span>`;
+  if (status === "false_misleading") {
+    return `<span class="badge badge-false_misleading" title="Marked false or misleading after moderator verification">False / Misleading</span>`;
+  }
+  return `<span class="badge badge-community_submitted" title="Submitted by a community member; pending moderator verification">Pending Verification</span>`;
 }
 
 function linkifyText(rawText) {
@@ -514,15 +611,101 @@ export function openAuthModal(state, onSuccess, initialTab = "login") {
   };
 }
 
+function _bindHierarchicalCategoryPicker({
+  categories,
+  pillarSel,
+  catSel,
+  subSel,
+  subCustomInput,
+  initialCategoryId = "",
+  initialSubcategory = "",
+  onCategoryChange = null,
+}) {
+  const { pillars, byId, collectDescendants, findRootPillarId } = splitCategoryHierarchy(categories);
+  const defaultLeaf = categories.find((c) => Boolean(c.parent_id)) || pillars[0];
+  const seedCatId = (initialCategoryId && byId.has(initialCategoryId)) ? initialCategoryId : (defaultLeaf?.id || "");
+  const initialPillarId = findRootPillarId(seedCatId);
+
+  pillarSel.innerHTML = pillars
+    .map((p) => `<option value="${esc(p.id)}" ${p.id === initialPillarId ? "selected" : ""}>${esc(p.name)} (Pillar)</option>`)
+    .join("");
+
+  const syncSubcategoryPicker = (catId, desiredSubcat = "") => {
+    if (!subSel) return;
+    const childSlugs = collectDescendants(catId).map((c) => ({ val: c.slug, label: c.name }));
+    const presets = SUBCATEGORY_PRESETS[catId] || [];
+    const seen = new Set();
+    const opts = [];
+    for (const item of [...presets, ...childSlugs]) {
+      if (!seen.has(item.val)) {
+        seen.add(item.val);
+        opts.push(item);
+      }
+    }
+    const cleanDesired = (desiredSubcat || "").trim();
+    const matchesKnown = cleanDesired && seen.has(cleanDesired);
+    subSel.innerHTML =
+      `<option value="">None / General</option>` +
+      opts.map((o) => `<option value="${esc(o.val)}" ${o.val === cleanDesired ? "selected" : ""}>${esc(o.label)}</option>`).join("") +
+      `<option value="__custom__" ${cleanDesired && !matchesKnown ? "selected" : ""}>Custom topic...</option>`;
+
+    if (subCustomInput) {
+      const showCustom = Boolean(cleanDesired && !matchesKnown);
+      subCustomInput.classList.toggle("hidden", !showCustom);
+      subCustomInput.value = showCustom ? cleanDesired : "";
+    }
+  };
+
+  const syncChildCategories = (pillarId, desiredCatId = "", desiredSubcat = "") => {
+    const pillar = byId.get(pillarId);
+    const kids = collectDescendants(pillarId);
+    const choices = kids.length ? kids : (pillar ? [pillar] : []);
+    const pickId = choices.some((c) => c.id === desiredCatId) ? desiredCatId : (choices[0]?.id || "");
+    catSel.innerHTML = choices
+      .map((c) => {
+        const prefix = c.depth > 0 ? "↳ ".repeat(Math.min(c.depth, 2)) : "";
+        return `<option value="${esc(c.id)}" data-anon="${c.allow_anonymous ? "1" : "0"}" ${c.id === pickId ? "selected" : ""}>${prefix}${esc(c.name)}${c.allow_anonymous ? " (Anon eligible)" : ""}</option>`;
+      })
+      .join("");
+    syncSubcategoryPicker(pickId, desiredSubcat);
+    if (onCategoryChange) onCategoryChange(pickId);
+  };
+
+  pillarSel.onchange = () => syncChildCategories(pillarSel.value, "", "");
+  catSel.onchange = () => {
+    syncSubcategoryPicker(catSel.value, "");
+    if (onCategoryChange) onCategoryChange(catSel.value);
+  };
+  if (subSel && subCustomInput) {
+    subSel.onchange = () => {
+      const isCustom = subSel.value === "__custom__";
+      subCustomInput.classList.toggle("hidden", !isCustom);
+      if (isCustom) subCustomInput.focus();
+      else subCustomInput.value = "";
+    };
+  }
+
+  syncChildCategories(initialPillarId, seedCatId, initialSubcategory);
+  return {
+    selectCategory: (catId, subcat = "") => {
+      const nextPillar = findRootPillarId(catId);
+      pillarSel.value = nextPillar;
+      syncChildCategories(nextPillar, catId, subcat);
+    },
+    readSubcategory: () => {
+      if (!subSel) return "";
+      if (subSel.value === "__custom__") return (subCustomInput?.value || "").trim();
+      return (subSel.value || "").trim();
+    },
+  };
+}
+
 export function openCreatePostModal(state, onCreated) {
   if (!state.user) {
     openAuthModal(state, async () => { await onCreated(); });
     return;
   }
 
-  const catOptions = (state.categories || [])
-    .map((c) => `<option value="${esc(c.id)}" data-anon="${c.allow_anonymous ? "1" : "0"}">${esc(c.name)}${c.allow_anonymous ? " (Anon eligible)" : ""}</option>`)
-    .join("");
   const locOptions = (state.locations || [])
     .map((l) => `<option value="${esc(l.id)}" ${l.id === state.selectedLocationId ? "selected" : ""}>${esc(l.name)}${l.district ? ` — ${esc(l.district)}` : ""}</option>`)
     .join("");
@@ -560,9 +743,21 @@ export function openCreatePostModal(state, onCreated) {
 
       <div class="grid-3">
         <div class="form-group">
-          <label class="form-label">Category</label>
-          <select class="select" name="category_id" id="cp-category" required>${catOptions}</select>
+          <label class="form-label" for="cp-pillar">Pillar (Top Group)</label>
+          <select class="select" id="cp-pillar"></select>
         </div>
+        <div class="form-group">
+          <label class="form-label" for="cp-category">Category</label>
+          <select class="select" name="category_id" id="cp-category" required></select>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="cp-subcategory">Subcategory (Optional)</label>
+          <select class="select" id="cp-subcategory"></select>
+          <input class="input mt-1 hidden" id="cp-subcategory-custom" maxlength="80" placeholder="Enter custom subcategory" />
+        </div>
+      </div>
+
+      <div class="grid-2">
         <div class="form-group">
           <label class="form-label">Event Location (distinct from profile)</label>
           <div class="flex gap-2">
@@ -630,7 +825,10 @@ export function openCreatePostModal(state, onCreated) {
 
   modal.querySelector("#cp-close").onclick = closeModal;
 
+  const pillarSel = modal.querySelector("#cp-pillar");
   const catSel = modal.querySelector("#cp-category");
+  const subSel = modal.querySelector("#cp-subcategory");
+  const subCustom = modal.querySelector("#cp-subcategory-custom");
   const anonChk = modal.querySelector("#cp-anon");
   const anonWrap = modal.querySelector("#cp-anon-wrap");
   const updateAnonEligibility = () => {
@@ -640,8 +838,14 @@ export function openCreatePostModal(state, onCreated) {
     if (!allowed) anonChk.checked = false;
     anonWrap.style.opacity = allowed ? "1" : "0.55";
   };
-  catSel.onchange = updateAnonEligibility;
-  updateAnonEligibility();
+  const catPicker = _bindHierarchicalCategoryPicker({
+    categories: state.categories || [],
+    pillarSel,
+    catSel,
+    subSel,
+    subCustomInput: subCustom,
+    onCategoryChange: updateAnonEligibility,
+  });
 
   const checkDupeAndSuggest = async () => {
     const cap = modal.querySelector("#cp-caption").value.trim();
@@ -674,8 +878,7 @@ export function openCreatePostModal(state, onCreated) {
     if (!cap) return showToast("Enter a headline first so AI can suggest a category.", "error");
     try {
       const res = await apiFetch("/api/ai/suggest-category", { method: "POST", body: { caption: cap, description: desc } });
-      catSel.value = res.suggested_category_id;
-      updateAnonEligibility();
+      catPicker.selectCategory(res.suggested_category_id);
       showToast(`Suggested category: ${res.suggested_category_name} (${res.confidence} confidence)`, "success");
     } catch (err) {
       showToast(err.message, "error");
@@ -728,7 +931,7 @@ export function openCreatePostModal(state, onCreated) {
     box.classList.remove("hidden");
     box.innerHTML = `
       <div class="text-xs text-muted mb-1">POST PREVIEW &middot; ${anonChk.checked ? "Anonymous Citizen Reporter" : `@${esc(state.user.username)}`}</div>
-      <div class="flex gap-2 mb-2"><span class="badge badge-community_submitted">Community Submitted</span><span class="badge badge-loc">${esc(locText)}</span><span class="badge">${esc(catText)}</span></div>
+      <div class="flex gap-2 mb-2"><span class="badge badge-community_submitted">Pending Verification</span><span class="badge badge-loc">${esc(locText)}</span><span class="badge">${esc(catText)}</span></div>
       <strong>${esc(cap || "(No headline yet)")}</strong>
       <p class="text-sm text-secondary mt-1">${esc(desc)}</p>
     `;
@@ -745,6 +948,8 @@ export function openCreatePostModal(state, onCreated) {
     fd.append("caption", modal.querySelector("#cp-caption").value);
     fd.append("description", modal.querySelector("#cp-description").value);
     fd.append("category_id", catSel.value);
+    const chosenSubcat = catPicker.readSubcategory();
+    if (chosenSubcat) fd.append("subcategory", chosenSubcat);
     fd.append("location_id", modal.querySelector("#cp-location").value);
     fd.append("location_label", modal.querySelector("#cp-loc-label").value);
     fd.append("visibility", modal.querySelector("#cp-visibility").value);
@@ -1001,10 +1206,52 @@ export function openReportModal(targetType, targetId, state, onReported) {
   };
 }
 
+export function openAppealModal(targetType, targetId, targetLabel, state, onSubmitted) {
+  if (!state.user) {
+    openAuthModal(state, () => {});
+    return null;
+  }
+  const modal = openModal(`
+    <div class="flex-between mb-3">
+      <strong>Submit Moderation Appeal</strong>
+      <button type="button" class="btn btn-ghost btn-sm" id="app-close">Close</button>
+    </div>
+    <p class="text-xs text-muted mb-2">
+      Request a moderator review for <strong>${esc(targetType.replace("_", " "))}</strong>: ${esc(targetLabel || targetId)}
+    </p>
+    <form id="app-modal-form">
+      <div class="form-group">
+        <label class="form-label" for="app-reason-input">Appeal Explanation (5–1500 chars)</label>
+        <textarea class="textarea" id="app-reason-input" name="reason" required minlength="5" maxlength="1500" placeholder="Explain what context or correction supports restoring or re-verifying this submission..."></textarea>
+      </div>
+      <div class="flex gap-2">
+        <button class="btn btn-primary" type="submit">Submit Appeal</button>
+        <button class="btn btn-outline" type="button" id="app-cancel">Cancel</button>
+      </div>
+    </form>
+  `);
+  if (!modal) return null;
+  modal.querySelector("#app-close").onclick = closeModal;
+  modal.querySelector("#app-cancel").onclick = closeModal;
+  modal.querySelector("#app-modal-form").onsubmit = async (ev) => {
+    ev.preventDefault();
+    const reason = modal.querySelector("#app-reason-input").value.trim();
+    try {
+      await apiFetch("/api/appeals", {
+        method: "POST",
+        body: { target_type: targetType, target_id: targetId, reason },
+      });
+      closeModal();
+      showToast("Moderation appeal submitted for review.", "success");
+      if (onSubmitted) await onSubmitted();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  return modal;
+}
+
 export function openEditPostModal(post, state, onSaved) {
-  const catOptions = (state.categories || [])
-    .map((c) => `<option value="${esc(c.id)}" ${c.id === post.category.id ? "selected" : ""}>${esc(c.name)}</option>`)
-    .join("");
   const locOptions = (state.locations || [])
     .map((l) => `<option value="${esc(l.id)}" ${l.id === post.location.id ? "selected" : ""}>${esc(l.name)}</option>`)
     .join("");
@@ -1023,23 +1270,43 @@ export function openEditPostModal(post, state, onSaved) {
         <label class="form-label">Description</label>
         <textarea class="textarea" name="description" maxlength="4000">${esc(post.description || "")}</textarea>
       </div>
-      <div class="grid-2">
+      <div class="grid-3">
         <div class="form-group">
-          <label class="form-label">Category</label>
-          <select class="select" name="category_id">${catOptions}</select>
+          <label class="form-label" for="ep-pillar">Pillar (Top Group)</label>
+          <select class="select" id="ep-pillar"></select>
         </div>
+        <div class="form-group">
+          <label class="form-label" for="ep-category">Category</label>
+          <select class="select" name="category_id" id="ep-category"></select>
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="ep-subcategory">Subcategory</label>
+          <select class="select" id="ep-subcategory"></select>
+          <input class="input mt-1 hidden" id="ep-subcategory-custom" maxlength="80" placeholder="Custom subcategory" />
+        </div>
+      </div>
+      <div class="grid-2">
         <div class="form-group">
           <label class="form-label">Event Location</label>
           <select class="select" name="location_id">${locOptions}</select>
         </div>
-      </div>
-      <div class="form-group">
-        <label class="form-label">Location Label</label>
-        <input class="input" name="location_label" value="${esc(post.location.label || "")}" />
+        <div class="form-group">
+          <label class="form-label">Location Label</label>
+          <input class="input" name="location_label" value="${esc(post.location.label || "")}" />
+        </div>
       </div>
       <button class="btn btn-primary" type="submit">Save Changes</button>
     </form>
   `);
+  const catPicker = _bindHierarchicalCategoryPicker({
+    categories: state.categories || [],
+    pillarSel: modal.querySelector("#ep-pillar"),
+    catSel: modal.querySelector("#ep-category"),
+    subSel: modal.querySelector("#ep-subcategory"),
+    subCustomInput: modal.querySelector("#ep-subcategory-custom"),
+    initialCategoryId: post.category?.id || "",
+    initialSubcategory: post.subcategory || post.category?.subcategory || "",
+  });
   modal.querySelector("#ep-close").onclick = closeModal;
   modal.querySelector("#ep-form").onsubmit = async (ev) => {
     ev.preventDefault();
@@ -1051,6 +1318,7 @@ export function openEditPostModal(post, state, onSaved) {
           caption: fd.get("caption"),
           description: fd.get("description"),
           category_id: fd.get("category_id"),
+          subcategory: catPicker.readSubcategory(),
           location_id: fd.get("location_id"),
           location_label: fd.get("location_label"),
         },
@@ -1106,8 +1374,9 @@ export async function openShareCardModal(post) {
     ctx.fillText("THE WORLD THROUGH YOUR LENS", 66, 80);
 
     // Verification & category pills
-    const statusText = (post.verification_status || "community_submitted").replace("_", " ").toUpperCase();
-    ctx.fillStyle = post.verification_status === "verified" ? "#16a34a" : "#4f46e5";
+    const rawStatus = post.verification_status || "community_submitted";
+    const statusText = verificationLabelText(rawStatus).toUpperCase();
+    ctx.fillStyle = rawStatus === "verified" ? "#16a34a" : (rawStatus === "false_misleading" || rawStatus === "disputed") ? "#dc2626" : "#4f46e5";
     ctx.fillRect(42, 112, 210, 28);
     ctx.fillStyle = "#ffffff";
     ctx.font = "700 13px Inter, sans-serif";

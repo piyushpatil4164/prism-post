@@ -10,7 +10,15 @@ from starlette.routing import Route
 from app.backup import BackupLockedError, InsufficientDiskSpaceError, create_backup, get_backup_health, list_backups
 from app.database import db_session, new_id, rows_to_dicts, run_db_async
 from app.security import require_role, utc_now_iso
-from app.utils import create_notification, enrich_posts, recompute_reputation
+from app.utils import VALID_VERIFICATION_STATUSES, create_notification, enrich_posts, recompute_reputation
+
+
+def _verification_label(status: str) -> str:
+    if status == "community_submitted":
+        return "Pending Verification"
+    if status == "false_misleading":
+        return "False / Misleading"
+    return status.replace("_", " ").title()
 
 
 def _log_mod_action(conn, moderator_id: str, target_type: str, target_id: str, action: str, reason: str = "", meta: dict | None = None):
@@ -181,7 +189,7 @@ async def admin_list_posts(request: Request):
         actor = require_role(conn, request, {"moderator", "admin"})
         where = ["1=1"]
         params = []
-        if status_filter in {"community_submitted", "under_review", "verified", "disputed", "corrected"}:
+        if status_filter in VALID_VERIFICATION_STATUSES:
             where.append("ps.verification_status = ?")
             params.append(status_filter)
         if anon_only:
@@ -213,8 +221,8 @@ async def admin_verify_post(request: Request):
     post_id = request.path_params["post_id"]
     body = await request.json()
     status = str(body.get("verification_status", "")).strip()
-    notes = str(body.get("notes", "")).strip()
-    if status not in {"community_submitted", "under_review", "verified", "disputed", "corrected"}:
+    notes = str(body.get("notes", "")).strip()[:1000]
+    if status not in VALID_VERIFICATION_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid verification status.")
 
     with db_session() as conn:
@@ -241,12 +249,12 @@ async def admin_verify_post(request: Request):
             conn,
             post["author_id"],
             "verification",
-            f"Post status updated: {status.replace('_', ' ').title()}",
+            f"Post status updated: {_verification_label(status)}",
             notes or post["caption"][:90],
             post_id=post_id,
             link_url=f"#post/{post_id}",
         )
-        return JSONResponse({"post_id": post_id, "verification_status": status})
+        return JSONResponse({"post_id": post_id, "verification_status": status, "notes": notes})
 
 
 async def admin_toggle_breaking(request: Request):
@@ -415,11 +423,22 @@ async def admin_manage_categories(request: Request):
     with db_session() as conn:
         actor = require_role(conn, request, {"admin"})
         if request.method == "POST":
-            name = str(body.get("name", "")).strip()
+            name = str(body.get("name", "")).strip()[:80]
             if not name:
                 raise HTTPException(status_code=400, detail="Category name is required.")
-            cid = f"cat-{_slugify(name)}"
+            slug_base = _slugify(str(body.get("slug") or name))
+            cid = f"cat-{slug_base}"
+            dup = conn.execute(
+                "SELECT id FROM categories WHERE id = ? OR LOWER(name) = LOWER(?) OR LOWER(slug) = LOWER(?)",
+                (cid, name, slug_base),
+            ).fetchone()
+            if dup:
+                raise HTTPException(status_code=409, detail="A category with this name or slug already exists.")
+
             parent_id = str(body.get("parent_id", "")).strip() or None
+            if parent_id and not conn.execute("SELECT 1 FROM categories WHERE id = ?", (parent_id,)).fetchone():
+                raise HTTPException(status_code=400, detail="Parent category does not exist.")
+
             conn.execute(
                 """
                 INSERT INTO categories (id, name, slug, description, color, allow_anonymous, parent_id, is_active, display_order)
@@ -428,9 +447,9 @@ async def admin_manage_categories(request: Request):
                 (
                     cid,
                     name,
-                    _slugify(name),
-                    str(body.get("description", "")).strip(),
-                    str(body.get("color", "#2563EB")).strip(),
+                    slug_base,
+                    str(body.get("description", "")).strip()[:400],
+                    str(body.get("color", "#2563EB")).strip()[:24],
                     int(bool(body.get("allow_anonymous", False))),
                     parent_id,
                     int(body.get("display_order", 50)),
@@ -444,8 +463,34 @@ async def admin_manage_categories(request: Request):
         existing = conn.execute("SELECT * FROM categories WHERE id = ?", (cid,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Category not found.")
+
+        next_name = str(body.get("name", existing["name"])).strip()[:80]
+        if not next_name:
+            raise HTTPException(status_code=400, detail="Category name cannot be empty.")
+        dup = conn.execute(
+            "SELECT id FROM categories WHERE id <> ? AND LOWER(name) = LOWER(?)",
+            (cid, next_name),
+        ).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail="Another category already uses that name.")
+
         parent_id = body.get("parent_id", existing["parent_id"])
         parent_id = (str(parent_id).strip() or None) if parent_id is not None else None
+        if parent_id == cid:
+            raise HTTPException(status_code=400, detail="A category cannot be its own parent.")
+        if parent_id:
+            if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (parent_id,)).fetchone():
+                raise HTTPException(status_code=400, detail="Parent category does not exist.")
+            # Guard against circular ancestry (e.g., setting parent to a descendant)
+            curr = parent_id
+            visited: set[str] = set()
+            while curr and curr not in visited:
+                if curr == cid:
+                    raise HTTPException(status_code=400, detail="Circular category hierarchy is not permitted.")
+                visited.add(curr)
+                prow = conn.execute("SELECT parent_id FROM categories WHERE id = ?", (curr,)).fetchone()
+                curr = prow["parent_id"] if prow else None
+
         conn.execute(
             """
             UPDATE categories
@@ -453,16 +498,16 @@ async def admin_manage_categories(request: Request):
             WHERE id = ?
             """,
             (
-                str(body.get("name", existing["name"])).strip(),
-                str(body.get("description", existing["description"])).strip(),
-                str(body.get("color", existing["color"])).strip(),
+                next_name,
+                str(body.get("description", existing["description"])).strip()[:400],
+                str(body.get("color", existing["color"])).strip()[:24],
                 int(bool(body.get("allow_anonymous", existing["allow_anonymous"]))),
                 parent_id,
                 int(bool(body.get("is_active", existing["is_active"]))),
                 cid,
             ),
         )
-        _log_mod_action(conn, actor["id"], "category", cid, "update_category")
+        _log_mod_action(conn, actor["id"], "category", cid, "update_category", next_name)
         row = conn.execute("SELECT * FROM categories WHERE id = ?", (cid,)).fetchone()
         return JSONResponse({"category": dict(row)})
 
@@ -567,7 +612,17 @@ async def admin_stories_and_ecosystem(request: Request):
                 """
             ).fetchall()
         )
-        appeals = rows_to_dicts(conn.execute("SELECT a.*, u.username FROM moderation_appeals a JOIN users u ON u.id = a.user_id ORDER BY a.created_at DESC LIMIT 40").fetchall())
+        appeals = rows_to_dicts(
+            conn.execute(
+                """
+                SELECT a.*, u.username
+                FROM moderation_appeals a
+                JOIN users u ON u.id = a.user_id
+                ORDER BY CASE a.status WHEN 'pending' THEN 0 ELSE 1 END, a.created_at DESC
+                LIMIT 60
+                """
+            ).fetchall()
+        )
         return JSONResponse({"stories": stories, "groups": groups, "civic_issues": civic, "polls": polls, "events": events, "appeals": appeals})
 
 
@@ -636,13 +691,14 @@ async def admin_moderate_ecosystem_item(request: Request):
                 conn.execute("UPDATE live_stories SET is_removed = ?, updated_at = ? WHERE id = ?", (int(bool(removed)), utc_now_iso(), item_id))
         elif kind == "story-update":
             v = body.get("verification_status")
-            if v in {"community_submitted", "under_review", "verified", "disputed", "corrected"}:
-                now_ts = utc_now_iso()
-                conn.execute("UPDATE story_updates SET verification_status = ? WHERE id = ?", (v, item_id))
-                conn.execute(
-                    "UPDATE live_stories SET updated_at = ? WHERE id = (SELECT story_id FROM story_updates WHERE id = ?)",
-                    (now_ts, item_id),
-                )
+            if v not in VALID_VERIFICATION_STATUSES:
+                raise HTTPException(status_code=400, detail="Invalid verification status.")
+            now_ts = utc_now_iso()
+            conn.execute("UPDATE story_updates SET verification_status = ? WHERE id = ?", (v, item_id))
+            conn.execute(
+                "UPDATE live_stories SET updated_at = ? WHERE id = (SELECT story_id FROM story_updates WHERE id = ?)",
+                (now_ts, item_id),
+            )
         elif kind == "group":
             conn.execute("UPDATE community_groups SET is_removed = ? WHERE id = ?", (int(bool(body.get("is_removed", True))), item_id))
         elif kind == "civic":
@@ -652,10 +708,38 @@ async def admin_moderate_ecosystem_item(request: Request):
         elif kind == "event":
             return JSONResponse(_apply_event_moderation(conn, actor, item_id, body))
         elif kind == "appeal":
-            st = body.get("status", "approved")
-            notes = str(body.get("reviewer_notes", "")).strip()
-            if st in {"pending", "approved", "rejected"}:
-                conn.execute("UPDATE moderation_appeals SET status = ?, reviewed_by = ?, reviewer_notes = ?, updated_at = ? WHERE id = ?", (st, actor["id"], notes, utc_now_iso(), item_id))
+            st = str(body.get("status", "")).strip()
+            if st not in {"pending", "approved", "rejected"}:
+                raise HTTPException(status_code=400, detail="Appeal status must be pending, approved, or rejected.")
+            notes = str(body.get("reviewer_notes") or body.get("notes") or "").strip()[:1000]
+            appeal = conn.execute("SELECT * FROM moderation_appeals WHERE id = ?", (item_id,)).fetchone()
+            if not appeal:
+                raise HTTPException(status_code=404, detail="Appeal not found.")
+            conn.execute(
+                "UPDATE moderation_appeals SET status = ?, reviewed_by = ?, reviewer_notes = ?, updated_at = ? WHERE id = ?",
+                (st, actor["id"], notes, utc_now_iso(), item_id),
+            )
+            _log_mod_action(
+                conn,
+                actor["id"],
+                "appeal",
+                item_id,
+                f"appeal:{st}",
+                notes,
+                {"target_type": appeal["target_type"], "target_id": appeal["target_id"]},
+            )
+            if st in {"approved", "rejected"}:
+                create_notification(
+                    conn,
+                    appeal["user_id"],
+                    "moderation",
+                    f"Appeal {st.title()}",
+                    notes or f"Your appeal for {appeal['target_type'].replace('_', ' ')} was {st}.",
+                    actor_id=actor["id"],
+                    post_id=appeal["target_id"] if appeal["target_type"] == "post" else None,
+                    link_url="#profile",
+                )
+            return JSONResponse({"ok": True, "appeal_id": item_id, "status": st, "reviewer_notes": notes})
         else:
             raise HTTPException(status_code=400, detail="Unsupported moderation item kind.")
         _log_mod_action(conn, actor["id"], kind, item_id, f"moderate_{kind}")
