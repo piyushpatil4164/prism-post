@@ -434,129 +434,7 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
         )
         conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('004_stage0_db_indexes')")
 
-    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone():
-        # Ensure hierarchy columns exist safely even on unusual legacy snapshots
-        cat_cols = _table_columns(conn, "categories")
-        if "parent_id" not in cat_cols:
-            conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL")
-        post_cols = _table_columns(conn, "posts")
-        if "subcategory" not in post_cols:
-            conn.execute("ALTER TABLE posts ADD COLUMN subcategory TEXT NOT NULL DEFAULT ''")
-
-        posts_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()
-        posts_sql = (posts_ddl_row["sql"] or "") if posts_ddl_row else ""
-        story_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()
-        story_sql = (story_ddl_row["sql"] or "") if story_ddl_row else ""
-
-        need_posts_rebuild = "false_misleading" not in posts_sql
-        need_story_rebuild = "false_misleading" not in story_sql
-
-        if need_posts_rebuild or need_story_rebuild:
-            if conn.in_transaction:
-                conn.commit()
-            conn.execute("PRAGMA foreign_keys = OFF;")
-            if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 0:
-                raise RuntimeError("Cannot safely disable SQLite foreign_keys for schema migration.")
-            try:
-                if need_posts_rebuild:
-                    conn.executescript(
-                        """
-                        BEGIN IMMEDIATE;
-                        CREATE TABLE posts_v5 (
-                            id TEXT PRIMARY KEY,
-                            author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                            caption TEXT NOT NULL,
-                            description TEXT NOT NULL DEFAULT '',
-                            category_id TEXT NOT NULL REFERENCES categories(id),
-                            location_id TEXT NOT NULL REFERENCES locations(id),
-                            location_label TEXT NOT NULL DEFAULT '',
-                            is_approximate_location INTEGER NOT NULL DEFAULT 0,
-                            latitude REAL,
-                            longitude REAL,
-                            visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
-                            is_anonymous INTEGER NOT NULL DEFAULT 0,
-                            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
-                            is_breaking INTEGER NOT NULL DEFAULT 0,
-                            is_sensitive INTEGER NOT NULL DEFAULT 0,
-                            language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
-                            story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
-                            likes_count INTEGER NOT NULL DEFAULT 0,
-                            comments_count INTEGER NOT NULL DEFAULT 0,
-                            shares_count INTEGER NOT NULL DEFAULT 0,
-                            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-                            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-                            subcategory TEXT NOT NULL DEFAULT ''
-                        );
-                        INSERT INTO posts_v5 (
-                            id, author_id, caption, description, category_id, location_id, location_label,
-                            is_approximate_location, latitude, longitude, visibility, is_anonymous,
-                            verification_status, is_breaking, is_sensitive, language, story_id,
-                            likes_count, comments_count, shares_count, created_at, updated_at, subcategory
-                        )
-                        SELECT id, author_id, caption, description, category_id, location_id, location_label,
-                               is_approximate_location, latitude, longitude, visibility, is_anonymous,
-                               verification_status, is_breaking, is_sensitive, COALESCE(language, 'en'), story_id,
-                               likes_count, comments_count, shares_count, created_at, updated_at, COALESCE(subcategory, '')
-                        FROM posts;
-                        DROP TABLE posts;
-                        ALTER TABLE posts_v5 RENAME TO posts;
-                        CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
-                        CREATE INDEX IF NOT EXISTS idx_posts_location ON posts(location_id, created_at DESC);
-                        CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, created_at DESC);
-                        CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id, created_at DESC);
-                        CREATE INDEX IF NOT EXISTS idx_posts_verification ON posts(verification_status);
-                        CREATE INDEX IF NOT EXISTS idx_posts_subcategory ON posts(subcategory);
-                        CREATE INDEX IF NOT EXISTS idx_posts_visibility_created ON posts(visibility, created_at DESC);
-                        COMMIT;
-                        """
-                    )
-                if need_story_rebuild:
-                    conn.executescript(
-                        """
-                        BEGIN IMMEDIATE;
-                        CREATE TABLE story_updates_v5 (
-                            id TEXT PRIMARY KEY,
-                            story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
-                            post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
-                            contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                            update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
-                            headline TEXT NOT NULL,
-                            body TEXT NOT NULL DEFAULT '',
-                            media_url TEXT NOT NULL DEFAULT '',
-                            media_type TEXT NOT NULL DEFAULT '',
-                            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
-                            is_removed INTEGER NOT NULL DEFAULT 0,
-                            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-                        );
-                        INSERT INTO story_updates_v5 (
-                            id, story_id, post_id, contributor_id, update_type, headline,
-                            body, media_url, media_type, verification_status, is_removed, created_at
-                        )
-                        SELECT id, story_id, post_id, contributor_id, update_type, headline,
-                               body, media_url, media_type, verification_status, is_removed, created_at
-                        FROM story_updates;
-                        DROP TABLE story_updates;
-                        ALTER TABLE story_updates_v5 RENAME TO story_updates;
-                        CREATE INDEX IF NOT EXISTS idx_story_updates_story ON story_updates(story_id, created_at ASC);
-                        COMMIT;
-                        """
-                    )
-            finally:
-                if conn.in_transaction:
-                    conn.commit()
-                conn.execute("PRAGMA foreign_keys = ON;")
-
-        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
-            raise RuntimeError("Failed to re-enable SQLite foreign_keys after 005 migration.")
-
-        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
-        if fk_violations:
-            raise RuntimeError(f"Foreign key integrity errors after 005 migration: {[dict(r) for r in fk_violations]}")
-
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent ON categories(parent_id, is_active, display_order)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_appeals_user_status ON moderation_appeals(user_id, status, created_at DESC)")
-        _ensure_category_hierarchy(conn)
-        conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('005_stage2_categories_governance')")
+    _apply_migration_005(conn)
 
     # Default platform configuration
     defaults = [
@@ -567,6 +445,175 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
     ]
     for k, v in defaults:
         conn.execute("INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)", (k, v))
+
+
+def _rebuild_posts_v5(conn: sqlite3.Connection) -> None:
+    """Rebuild posts with the expanded Stage 2 verification_status CHECK constraint inside an active transaction."""
+    conn.execute("DROP TABLE IF EXISTS posts_v5;")
+    conn.execute(
+        """
+        CREATE TABLE posts_v5 (
+            id TEXT PRIMARY KEY,
+            author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            caption TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            category_id TEXT NOT NULL REFERENCES categories(id),
+            location_id TEXT NOT NULL REFERENCES locations(id),
+            location_label TEXT NOT NULL DEFAULT '',
+            is_approximate_location INTEGER NOT NULL DEFAULT 0,
+            latitude REAL,
+            longitude REAL,
+            visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+            is_anonymous INTEGER NOT NULL DEFAULT 0,
+            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+            is_breaking INTEGER NOT NULL DEFAULT 0,
+            is_sensitive INTEGER NOT NULL DEFAULT 0,
+            language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+            story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+            likes_count INTEGER NOT NULL DEFAULT 0,
+            comments_count INTEGER NOT NULL DEFAULT 0,
+            shares_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+            subcategory TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO posts_v5 (
+            id, author_id, caption, description, category_id, location_id, location_label,
+            is_approximate_location, latitude, longitude, visibility, is_anonymous,
+            verification_status, is_breaking, is_sensitive, language, story_id,
+            likes_count, comments_count, shares_count, created_at, updated_at, subcategory
+        )
+        SELECT id, author_id, caption, description, category_id, location_id, location_label,
+               is_approximate_location, latitude, longitude, visibility, is_anonymous,
+               verification_status, is_breaking, is_sensitive, COALESCE(language, 'en'), story_id,
+               likes_count, comments_count, shares_count, created_at, updated_at, COALESCE(subcategory, '')
+        FROM posts;
+        """
+    )
+    conn.execute("DROP TABLE posts;")
+    conn.execute("ALTER TABLE posts_v5 RENAME TO posts;")
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_posts_location ON posts(location_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id, created_at DESC);",
+        "CREATE INDEX IF NOT EXISTS idx_posts_verification ON posts(verification_status);",
+        "CREATE INDEX IF NOT EXISTS idx_posts_subcategory ON posts(subcategory);",
+        "CREATE INDEX IF NOT EXISTS idx_posts_visibility_created ON posts(visibility, created_at DESC);",
+    ):
+        conn.execute(idx_sql)
+
+
+def _rebuild_story_updates_v5(conn: sqlite3.Connection) -> None:
+    """Rebuild story_updates with the expanded Stage 2 verification_status CHECK constraint inside an active transaction."""
+    conn.execute("DROP TABLE IF EXISTS story_updates_v5;")
+    conn.execute(
+        """
+        CREATE TABLE story_updates_v5 (
+            id TEXT PRIMARY KEY,
+            story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+            post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+            contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+            headline TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            media_url TEXT NOT NULL DEFAULT '',
+            media_type TEXT NOT NULL DEFAULT '',
+            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+            is_removed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO story_updates_v5 (
+            id, story_id, post_id, contributor_id, update_type, headline,
+            body, media_url, media_type, verification_status, is_removed, created_at
+        )
+        SELECT id, story_id, post_id, contributor_id, update_type, headline,
+               body, media_url, media_type, verification_status, is_removed, created_at
+        FROM story_updates;
+        """
+    )
+    conn.execute("DROP TABLE story_updates;")
+    conn.execute("ALTER TABLE story_updates_v5 RENAME TO story_updates;")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_story_updates_story ON story_updates(story_id, created_at ASC);")
+
+
+def _apply_migration_005(conn: sqlite3.Connection) -> None:
+    """Atomically apply Migration 005 (table rebuilds, indexes, category hierarchy, and version marker)."""
+    if conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone():
+        return
+
+    posts_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()
+    posts_sql = (posts_ddl_row["sql"] or "") if posts_ddl_row else ""
+    story_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()
+    story_sql = (story_ddl_row["sql"] or "") if story_ddl_row else ""
+
+    need_posts_rebuild = "false_misleading" not in posts_sql
+    need_story_rebuild = "false_misleading" not in story_sql
+    need_fk_disabled = need_posts_rebuild or need_story_rebuild
+
+    # Commit any pending prior work before toggling PRAGMA foreign_keys (which is a no-op inside transactions).
+    if conn.in_transaction:
+        conn.commit()
+
+    if need_fk_disabled:
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 0:
+            raise RuntimeError("Cannot safely disable SQLite foreign_keys for schema migration.")
+
+    try:
+        conn.execute("BEGIN IMMEDIATE;")
+        cat_cols = _table_columns(conn, "categories")
+        if "parent_id" not in cat_cols:
+            conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL;")
+        post_cols = _table_columns(conn, "posts")
+        if "subcategory" not in post_cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN subcategory TEXT NOT NULL DEFAULT '';")
+
+        # Clean up any orphaned staging tables left behind by an earlier failed pre-fix attempt.
+        if posts_ddl_row:
+            conn.execute("DROP TABLE IF EXISTS posts_v5;")
+        if story_ddl_row:
+            conn.execute("DROP TABLE IF EXISTS story_updates_v5;")
+
+        if need_posts_rebuild:
+            _rebuild_posts_v5(conn)
+        if need_story_rebuild:
+            _rebuild_story_updates_v5(conn)
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent ON categories(parent_id, is_active, display_order);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_appeals_user_status ON moderation_appeals(user_id, status, created_at DESC);")
+        _ensure_category_hierarchy(conn)
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            raise RuntimeError(f"Foreign key integrity errors during 005 migration: {[dict(r) for r in fk_violations]}")
+
+        conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('005_stage2_categories_governance');")
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        if need_fk_disabled:
+            if conn.in_transaction:
+                conn.rollback()
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        raise RuntimeError("Failed to re-enable SQLite foreign_keys after 005 migration.")
+
+    fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+    if fk_violations:
+        raise RuntimeError(f"Foreign key integrity errors after 005 migration: {[dict(r) for r in fk_violations]}")
 
 
 def _seed_reference_data(conn: sqlite3.Connection) -> None:

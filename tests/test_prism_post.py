@@ -4531,6 +4531,297 @@ vm.runInContext(ecoCode, sandbox);
         self.assertEqual(proc.returncode, 0, f"Task 5 JS harness failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("TASK5_FRONTEND_HARNESS_OK", proc.stdout)
 
+    def test_31_stage2_migration_005_atomicity_and_failure_recovery(self):
+        from app import database as db_mod
+
+        migrations_dir = Path(__file__).resolve().parent.parent / "migrations"
+        tracked_tables = [
+            "users", "posts", "post_media", "comments", "hashtags",
+            "post_hashtags", "live_stories", "story_updates", "moderation_appeals",
+        ]
+
+        def _build_pre005_db(db_path: Path) -> dict[str, int]:
+            conn = get_connection(db_path)
+            try:
+                conn.executescript((migrations_dir / "001_initial_sqlite.sql").read_text(encoding="utf-8"))
+                conn.executescript((migrations_dir / "002_upgrade_sqlite.sql").read_text(encoding="utf-8"))
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = OFF;")
+                conn.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    DROP TABLE IF EXISTS posts;
+                    CREATE TABLE posts (
+                        id TEXT PRIMARY KEY,
+                        author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        caption TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        category_id TEXT NOT NULL REFERENCES categories(id),
+                        location_id TEXT NOT NULL REFERENCES locations(id),
+                        location_label TEXT NOT NULL DEFAULT '',
+                        is_approximate_location INTEGER NOT NULL DEFAULT 0,
+                        latitude REAL,
+                        longitude REAL,
+                        visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+                        is_anonymous INTEGER NOT NULL DEFAULT 0,
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+                        is_breaking INTEGER NOT NULL DEFAULT 0,
+                        is_sensitive INTEGER NOT NULL DEFAULT 0,
+                        language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+                        story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+                        likes_count INTEGER NOT NULL DEFAULT 0,
+                        comments_count INTEGER NOT NULL DEFAULT 0,
+                        shares_count INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        subcategory TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_location ON posts(location_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_verification ON posts(verification_status);
+                    CREATE INDEX IF NOT EXISTS idx_posts_subcategory ON posts(subcategory);
+                    CREATE INDEX IF NOT EXISTS idx_posts_visibility_created ON posts(visibility, created_at DESC);
+
+                    DROP TABLE IF EXISTS story_updates;
+                    CREATE TABLE story_updates (
+                        id TEXT PRIMARY KEY,
+                        story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+                        post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+                        contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+                        headline TEXT NOT NULL,
+                        body TEXT NOT NULL DEFAULT '',
+                        media_url TEXT NOT NULL DEFAULT '',
+                        media_type TEXT NOT NULL DEFAULT '',
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+                        is_removed INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_story_updates_story ON story_updates(story_id, created_at ASC);
+                    COMMIT;
+                    """
+                )
+                conn.execute("PRAGMA foreign_keys = ON;")
+
+                conn.execute(
+                    "INSERT INTO users (id, username, email, password_hash, email_verified) VALUES ('user-admin-001', ?, ?, 'hash', 1)",
+                    (settings.ADMIN_USERNAME, settings.ADMIN_EMAIL),
+                )
+                conn.execute("INSERT INTO profiles (user_id, display_name) VALUES ('user-admin-001', 'Admin')")
+                conn.execute("INSERT INTO user_roles (user_id, role) VALUES ('user-admin-001', 'admin')")
+                conn.execute(
+                    "INSERT INTO users (id, username, email, password_hash, email_verified) VALUES ('u-syn-1', 'syn_reporter', 'syn@example.com', 'hash', 1)"
+                )
+                conn.execute("INSERT INTO profiles (user_id, display_name) VALUES ('u-syn-1', 'Synthetic Reporter')")
+                for cid, name, slug, anon in [
+                    ("cat-traffic", "Traffic & Transport", "traffic-transport", 1),
+                    ("cat-weather", "Weather & Natural Disasters", "weather-natural-disasters", 0),
+                    ("cat-events", "Events & Celebrations", "events-celebrations", 0),
+                    ("cat-issues", "Public Issues", "public-issues", 1),
+                    ("cat-safety", "Public Safety", "public-safety", 1),
+                    ("cat-sports", "Sports", "sports", 0),
+                    ("cat-business", "Business & Economy", "business-economy", 0),
+                    ("cat-other", "Other News", "other-news", 0),
+                ]:
+                    conn.execute(
+                        "INSERT INTO categories (id, name, slug, allow_anonymous) VALUES (?, ?, ?, ?)",
+                        (cid, name, slug, anon),
+                    )
+                conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL")
+                conn.execute("INSERT INTO locations (id, name, slug, area_type, is_primary_coverage) VALUES ('loc-mumbai', 'Mumbai', 'mumbai', 'city', 1)")
+                conn.execute(
+                    "INSERT INTO live_stories (id, title, summary, category_id, location_id, created_by) VALUES ('st-syn-1', 'Synthetic Story', 'Ongoing', 'cat-traffic', 'loc-mumbai', 'u-syn-1')"
+                )
+                conn.execute(
+                    "INSERT INTO posts (id, author_id, caption, category_id, location_id, verification_status, subcategory, story_id) VALUES ('p-syn-1', 'u-syn-1', 'Synthetic transit alert', 'cat-traffic', 'loc-mumbai', 'verified', 'highway_delay', 'st-syn-1')"
+                )
+                conn.execute(
+                    "INSERT INTO post_media (id, post_id, media_type, file_path, url, mime_type, file_size) VALUES ('pm-syn-1', 'p-syn-1', 'image', 'uploads/syn.png', '/uploads/syn.png', 'image/png', 2048)"
+                )
+                conn.execute("INSERT INTO comments (id, post_id, author_id, body) VALUES ('c-syn-1', 'p-syn-1', 'u-syn-1', 'Synthetic comment')")
+                conn.execute("INSERT INTO hashtags (id, tag) VALUES ('h-syn-1', 'traffic')")
+                conn.execute("INSERT INTO post_hashtags (post_id, hashtag_id) VALUES ('p-syn-1', 'h-syn-1')")
+                conn.execute(
+                    "INSERT INTO story_updates (id, story_id, post_id, contributor_id, headline, verification_status) VALUES ('su-syn-1', 'st-syn-1', 'p-syn-1', 'u-syn-1', 'Synthetic update', 'verified')"
+                )
+                conn.execute(
+                    "INSERT INTO moderation_appeals (id, user_id, target_type, target_id, reason) VALUES ('ap-syn-1', 'u-syn-1', 'post', 'p-syn-1', 'Synthetic appeal')"
+                )
+                for ver in ("002_upgrade", "003_stage0_search_events", "004_stage0_db_indexes"):
+                    conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (ver,))
+                conn.commit()
+                return {t: conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"] for t in tracked_tables}
+            finally:
+                conn.close()
+
+        def _assert_pre005_unmigrated(db_path: Path, expected_counts: dict[str, int]) -> None:
+            conn = get_connection(db_path)
+            try:
+                tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+                self.assertNotIn("posts_v5", tables)
+                self.assertNotIn("story_updates_v5", tables)
+                posts_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()["sql"]
+                story_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()["sql"]
+                self.assertNotIn("false_misleading", posts_sql)
+                self.assertNotIn("false_misleading", story_sql)
+                self.assertIsNone(
+                    conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone()
+                )
+                self.assertIsNone(
+                    conn.execute("SELECT 1 FROM categories WHERE id LIKE 'cat-pillar-%'").fetchone()
+                )
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                actual_counts = {t: conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"] for t in tracked_tables}
+                self.assertEqual(actual_counts, expected_counts)
+                row = conn.execute("SELECT caption, category_id, subcategory FROM posts WHERE id = 'p-syn-1'").fetchone()
+                self.assertEqual((row["caption"], row["category_id"], row["subcategory"]), ("Synthetic transit alert", "cat-traffic", "highway_delay"))
+            finally:
+                conn.close()
+
+        def _assert_005_migrated_cleanly(db_path: Path, expected_counts: dict[str, int]) -> None:
+            conn = get_connection(db_path)
+            try:
+                tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+                self.assertNotIn("posts_v5", tables)
+                self.assertNotIn("story_updates_v5", tables)
+                posts_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()["sql"]
+                story_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()["sql"]
+                self.assertIn("false_misleading", posts_sql)
+                self.assertIn("false_misleading", story_sql)
+                mig_rows = conn.execute(
+                    "SELECT COUNT(*) AS c FROM schema_migrations WHERE version = '005_stage2_categories_governance'"
+                ).fetchone()["c"]
+                self.assertEqual(mig_rows, 1)
+                self.assertEqual(conn.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                idx_names = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()}
+                for req_idx in (
+                    "idx_posts_created_at", "idx_posts_location", "idx_posts_category",
+                    "idx_posts_author", "idx_posts_verification", "idx_posts_subcategory",
+                    "idx_posts_visibility_created", "idx_story_updates_story",
+                    "idx_categories_parent", "idx_appeals_user_status",
+                ):
+                    self.assertIn(req_idx, idx_names)
+                actual_counts = {t: conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"] for t in tracked_tables}
+                self.assertEqual(actual_counts, expected_counts)
+                cat_parent = conn.execute("SELECT parent_id FROM categories WHERE id = 'cat-traffic'").fetchone()["parent_id"]
+                self.assertEqual(cat_parent, "cat-pillar-civic-issues")
+                # Verify expanded constraint accepts false_misleading & rejects invalid status
+                conn.execute(
+                    "INSERT INTO posts (id, author_id, caption, category_id, location_id, verification_status) VALUES ('p-ok-fm', 'u-syn-1', 'Check fm', 'cat-other', 'loc-mumbai', 'false_misleading')"
+                )
+                conn.execute(
+                    "INSERT INTO story_updates (id, story_id, contributor_id, headline, verification_status) VALUES ('su-ok-fm', 'st-syn-1', 'u-syn-1', 'Check fm', 'false_misleading')"
+                )
+                conn.rollback()
+                with self.assertRaises(sqlite3.IntegrityError):
+                    conn.execute(
+                        "INSERT INTO posts (id, author_id, caption, category_id, location_id, verification_status) VALUES ('p-bad-fm', 'u-syn-1', 'Bad', 'cat-other', 'loc-mumbai', 'not_valid')"
+                    )
+                conn.rollback()
+            finally:
+                conn.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # 1. Injected failure during posts rebuild rolls back completely & restores foreign_keys=1
+            db_posts_fail = tmp_path / "posts_fail.db"
+            counts_1 = _build_pre005_db(db_posts_fail)
+
+            def _fail_in_posts(conn):
+                conn.execute("DROP TABLE IF EXISTS posts_v5;")
+                conn.execute("CREATE TABLE posts_v5 (id TEXT PRIMARY KEY);")
+                raise RuntimeError("injected failure during posts rebuild")
+
+            with patch.object(db_mod, "_rebuild_posts_v5", side_effect=_fail_in_posts):
+                conn_raw = get_connection(db_posts_fail)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "injected failure during posts rebuild"):
+                        db_mod._apply_migration_005(conn_raw)
+                    self.assertEqual(conn_raw.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                finally:
+                    conn_raw.close()
+
+            _assert_pre005_unmigrated(db_posts_fail, counts_1)
+            init_db(db_posts_fail, seed_demo=False)
+            init_db(db_posts_fail, seed_demo=False)
+            _assert_005_migrated_cleanly(db_posts_fail, counts_1)
+
+            # 2. Failure AFTER posts rebuild completes but BEFORE story_updates rebuild runs rolls back BOTH
+            db_between_fail = tmp_path / "between_fail.db"
+            counts_2 = _build_pre005_db(db_between_fail)
+
+            with patch.object(db_mod, "_rebuild_story_updates_v5", side_effect=RuntimeError("injected boundary failure before story_updates")):
+                conn_raw = get_connection(db_between_fail)
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "injected boundary failure before story_updates"):
+                        db_mod._apply_migration_005(conn_raw)
+                    self.assertEqual(conn_raw.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+                finally:
+                    conn_raw.close()
+
+            _assert_pre005_unmigrated(db_between_fail, counts_2)
+            init_db(db_between_fail, seed_demo=False)
+            _assert_005_migrated_cleanly(db_between_fail, counts_2)
+
+            # 3. Injected failure mid-way during story_updates rebuild rolls back BOTH posts & story_updates
+            db_story_fail = tmp_path / "story_fail.db"
+            counts_3 = _build_pre005_db(db_story_fail)
+
+            def _fail_in_story(conn):
+                conn.execute("DROP TABLE IF EXISTS story_updates_v5;")
+                conn.execute("CREATE TABLE story_updates_v5 (id TEXT PRIMARY KEY);")
+                raise RuntimeError("injected failure during story_updates rebuild")
+
+            with patch.object(db_mod, "_rebuild_story_updates_v5", side_effect=_fail_in_story):
+                with self.assertRaisesRegex(RuntimeError, "injected failure during story_updates rebuild"):
+                    init_db(db_story_fail, seed_demo=False)
+
+            _assert_pre005_unmigrated(db_story_fail, counts_3)
+            init_db(db_story_fail, seed_demo=False)
+            _assert_005_migrated_cleanly(db_story_fail, counts_3)
+
+            # 4. Failure during hierarchy seeding after rebuilds rolls back all DDL & skips version insert
+            db_hier_fail = tmp_path / "hier_fail.db"
+            counts_4 = _build_pre005_db(db_hier_fail)
+            with patch.object(db_mod, "_ensure_category_hierarchy", side_effect=RuntimeError("injected hierarchy failure")):
+                with self.assertRaisesRegex(RuntimeError, "injected hierarchy failure"):
+                    init_db(db_hier_fail, seed_demo=False)
+            _assert_pre005_unmigrated(db_hier_fail, counts_4)
+            init_db(db_hier_fail, seed_demo=False)
+            _assert_005_migrated_cleanly(db_hier_fail, counts_4)
+
+            # 5. Pre-existing orphaned staging tables are cleaned up cleanly during migration
+            db_orphan = tmp_path / "orphan_recovery.db"
+            counts_5 = _build_pre005_db(db_orphan)
+            conn_o = get_connection(db_orphan)
+            try:
+                conn_o.execute("CREATE TABLE posts_v5 (id TEXT PRIMARY KEY);")
+                conn_o.execute("CREATE TABLE story_updates_v5 (id TEXT PRIMARY KEY);")
+                conn_o.commit()
+            finally:
+                conn_o.close()
+            init_db(db_orphan, seed_demo=False)
+            _assert_005_migrated_cleanly(db_orphan, counts_5)
+
+            # 6. Fresh installation succeeds cleanly and idempotently
+            db_fresh = tmp_path / "fresh_install.db"
+            init_db(db_fresh, seed_demo=True)
+            init_db(db_fresh, seed_demo=True)
+            conn_f = get_connection(db_fresh)
+            try:
+                self.assertEqual(
+                    conn_f.execute("SELECT COUNT(*) AS c FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone()["c"],
+                    1,
+                )
+                self.assertEqual(conn_f.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                self.assertIn("false_misleading", conn_f.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()["sql"])
+                self.assertIn("false_misleading", conn_f.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()["sql"])
+            finally:
+                conn_f.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

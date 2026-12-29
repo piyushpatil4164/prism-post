@@ -66,3 +66,6 @@ python -m app.backup verify /data/backups/prism_post_20261222T060000Z.db
    ```
    This automatically verifies integrity/FKs/schema, saves a `.pre_restore_<TIMESTAMP>.db` snapshot, restores via SQLite `.backup()` into a staging file, verifies staging, clears stale `-wal`/`-shm` sidecars, and atomically replaces `PRISM_DB_PATH`.
 4. **Restart the web service** and confirm `GET /api/health` returns `{"status": "ok", "app": "Prism Post", "db": "ok", ...}`.
+
+> [!NOTE]
+> For Stage 2 migration (`005_stage2_categories_governance`) rollouts, code-only vs. full rollback incompatibilities, and media considerations in `/data/uploads`, see [STAGE2_DEPLOYMENT_AND_RECOVERY.md](STAGE2_DEPLOYMENT_AND_RECOVERY.md).
