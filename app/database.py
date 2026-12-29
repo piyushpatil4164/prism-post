@@ -186,6 +186,45 @@ def init_db(db_path: Path | None = None, seed_demo: bool = True) -> None:
             _seed_ecosystem_starters(conn)
 
 
+def _ensure_category_hierarchy(conn: sqlite3.Connection) -> None:
+    """Seed the five top-level parent pillars and link the eight legacy categories non-destructively."""
+    pillars = [
+        ("cat-pillar-news", "News", "news", "Local sports, economy, business, and public-interest journalism.", "newspaper", "#2563EB", 0, 1),
+        ("cat-pillar-incidents", "Incidents", "incidents", "Public safety incidents, weather hazards, storms, and emergency alerts.", "shield-alert", "#DC2626", 0, 2),
+        ("cat-pillar-events", "Events", "events", "Festivals, concerts, cultural gatherings, and local celebrations.", "sparkles", "#7C3AED", 0, 3),
+        ("cat-pillar-civic-issues", "Civic Issues", "civic-issues", "Traffic, transport disruptions, utilities, roads, and public infrastructure.", "alert-circle", "#EA580C", 0, 4),
+        ("cat-pillar-general", "General Updates", "general-updates", "Community happenings, neighborhood notices, and general stories.", "grid", "#6366F1", 0, 5),
+    ]
+    for cid, name, slug, desc, icon, color, allow_anon, order in pillars:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO categories (id, name, slug, description, icon, color, allow_anonymous, parent_id, is_active, display_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)
+            """,
+            (cid, name, slug, desc, icon, color, allow_anon, order),
+        )
+        conn.execute(
+            "UPDATE categories SET parent_id = NULL, display_order = ? WHERE id = ?",
+            (order, cid),
+        )
+
+    child_parent_map = [
+        ("cat-sports", "cat-pillar-news", 10),
+        ("cat-business", "cat-pillar-news", 15),
+        ("cat-safety", "cat-pillar-incidents", 20),
+        ("cat-weather", "cat-pillar-incidents", 25),
+        ("cat-events", "cat-pillar-events", 30),
+        ("cat-traffic", "cat-pillar-civic-issues", 40),
+        ("cat-issues", "cat-pillar-civic-issues", 45),
+        ("cat-other", "cat-pillar-general", 50),
+    ]
+    for child_id, parent_id, order in child_parent_map:
+        conn.execute(
+            "UPDATE categories SET parent_id = ?, display_order = ? WHERE id = ? AND (parent_id IS NULL OR parent_id = '')",
+            (parent_id, order, child_id),
+        )
+
+
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
     return {r["name"] for r in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
 
@@ -395,6 +434,130 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
         )
         conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('004_stage0_db_indexes')")
 
+    if not conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone():
+        # Ensure hierarchy columns exist safely even on unusual legacy snapshots
+        cat_cols = _table_columns(conn, "categories")
+        if "parent_id" not in cat_cols:
+            conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL")
+        post_cols = _table_columns(conn, "posts")
+        if "subcategory" not in post_cols:
+            conn.execute("ALTER TABLE posts ADD COLUMN subcategory TEXT NOT NULL DEFAULT ''")
+
+        posts_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()
+        posts_sql = (posts_ddl_row["sql"] or "") if posts_ddl_row else ""
+        story_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()
+        story_sql = (story_ddl_row["sql"] or "") if story_ddl_row else ""
+
+        need_posts_rebuild = "false_misleading" not in posts_sql
+        need_story_rebuild = "false_misleading" not in story_sql
+
+        if need_posts_rebuild or need_story_rebuild:
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("PRAGMA foreign_keys = OFF;")
+            if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 0:
+                raise RuntimeError("Cannot safely disable SQLite foreign_keys for schema migration.")
+            try:
+                if need_posts_rebuild:
+                    conn.executescript(
+                        """
+                        BEGIN IMMEDIATE;
+                        CREATE TABLE posts_v5 (
+                            id TEXT PRIMARY KEY,
+                            author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                            caption TEXT NOT NULL,
+                            description TEXT NOT NULL DEFAULT '',
+                            category_id TEXT NOT NULL REFERENCES categories(id),
+                            location_id TEXT NOT NULL REFERENCES locations(id),
+                            location_label TEXT NOT NULL DEFAULT '',
+                            is_approximate_location INTEGER NOT NULL DEFAULT 0,
+                            latitude REAL,
+                            longitude REAL,
+                            visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+                            is_anonymous INTEGER NOT NULL DEFAULT 0,
+                            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+                            is_breaking INTEGER NOT NULL DEFAULT 0,
+                            is_sensitive INTEGER NOT NULL DEFAULT 0,
+                            language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+                            story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+                            likes_count INTEGER NOT NULL DEFAULT 0,
+                            comments_count INTEGER NOT NULL DEFAULT 0,
+                            shares_count INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                            subcategory TEXT NOT NULL DEFAULT ''
+                        );
+                        INSERT INTO posts_v5 (
+                            id, author_id, caption, description, category_id, location_id, location_label,
+                            is_approximate_location, latitude, longitude, visibility, is_anonymous,
+                            verification_status, is_breaking, is_sensitive, language, story_id,
+                            likes_count, comments_count, shares_count, created_at, updated_at, subcategory
+                        )
+                        SELECT id, author_id, caption, description, category_id, location_id, location_label,
+                               is_approximate_location, latitude, longitude, visibility, is_anonymous,
+                               verification_status, is_breaking, is_sensitive, COALESCE(language, 'en'), story_id,
+                               likes_count, comments_count, shares_count, created_at, updated_at, COALESCE(subcategory, '')
+                        FROM posts;
+                        DROP TABLE posts;
+                        ALTER TABLE posts_v5 RENAME TO posts;
+                        CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_posts_location ON posts(location_id, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id, created_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_posts_verification ON posts(verification_status);
+                        CREATE INDEX IF NOT EXISTS idx_posts_subcategory ON posts(subcategory);
+                        CREATE INDEX IF NOT EXISTS idx_posts_visibility_created ON posts(visibility, created_at DESC);
+                        COMMIT;
+                        """
+                    )
+                if need_story_rebuild:
+                    conn.executescript(
+                        """
+                        BEGIN IMMEDIATE;
+                        CREATE TABLE story_updates_v5 (
+                            id TEXT PRIMARY KEY,
+                            story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+                            post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+                            contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                            update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+                            headline TEXT NOT NULL,
+                            body TEXT NOT NULL DEFAULT '',
+                            media_url TEXT NOT NULL DEFAULT '',
+                            media_type TEXT NOT NULL DEFAULT '',
+                            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+                            is_removed INTEGER NOT NULL DEFAULT 0,
+                            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                        );
+                        INSERT INTO story_updates_v5 (
+                            id, story_id, post_id, contributor_id, update_type, headline,
+                            body, media_url, media_type, verification_status, is_removed, created_at
+                        )
+                        SELECT id, story_id, post_id, contributor_id, update_type, headline,
+                               body, media_url, media_type, verification_status, is_removed, created_at
+                        FROM story_updates;
+                        DROP TABLE story_updates;
+                        ALTER TABLE story_updates_v5 RENAME TO story_updates;
+                        CREATE INDEX IF NOT EXISTS idx_story_updates_story ON story_updates(story_id, created_at ASC);
+                        COMMIT;
+                        """
+                    )
+            finally:
+                if conn.in_transaction:
+                    conn.commit()
+                conn.execute("PRAGMA foreign_keys = ON;")
+
+        if conn.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+            raise RuntimeError("Failed to re-enable SQLite foreign_keys after 005 migration.")
+
+        fk_violations = conn.execute("PRAGMA foreign_key_check;").fetchall()
+        if fk_violations:
+            raise RuntimeError(f"Foreign key integrity errors after 005 migration: {[dict(r) for r in fk_violations]}")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_categories_parent ON categories(parent_id, is_active, display_order)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_appeals_user_status ON moderation_appeals(user_id, status, created_at DESC)")
+        _ensure_category_hierarchy(conn)
+        conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES ('005_stage2_categories_governance')")
+
     # Default platform configuration
     defaults = [
         ("ai_enabled", "1"),
@@ -407,16 +570,16 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
 
 
 def _seed_reference_data(conn: sqlite3.Connection) -> None:
-    # Seed 8 official categories
+    # Seed 8 official categories (preserving exact IDs, names, and anonymous permissions)
     categories = [
-        ("cat-traffic", "Traffic & Transport", "traffic-transport", "Accidents, traffic congestion, road closures, and public transport updates.", "traffic", "#2563EB", 1, 1),
-        ("cat-weather", "Weather & Natural Disasters", "weather-natural-disasters", "Heavy rainfall, flooding, storms, earthquakes, and weather alerts.", "cloud-rain", "#0D9488", 0, 2),
-        ("cat-events", "Events & Celebrations", "events-celebrations", "Festivals, concerts, public gatherings, cultural events, and local celebrations.", "sparkles", "#7C3AED", 0, 3),
-        ("cat-issues", "Public Issues", "public-issues", "Water supply, electricity, roads, sanitation, and civic infrastructure problems.", "alert-circle", "#EA580C", 1, 4),
-        ("cat-safety", "Public Safety", "public-safety", "Public safety incidents, emergency information, and community safety alerts.", "shield-alert", "#DC2626", 1, 5),
-        ("cat-sports", "Sports", "sports", "Local sports, matches, tournaments, and community sporting events.", "trophy", "#16A34A", 0, 6),
-        ("cat-business", "Business & Economy", "business-economy", "Local business updates, markets, economic developments, and commercial events.", "briefcase", "#0284C7", 0, 7),
-        ("cat-other", "Other News", "other-news", "Interesting local happenings, community stories, and general updates.", "newspaper", "#6366F1", 0, 8),
+        ("cat-sports", "Sports", "sports", "Local sports, matches, tournaments, and community sporting events.", "trophy", "#16A34A", 0, 10),
+        ("cat-business", "Business & Economy", "business-economy", "Local business updates, markets, economic developments, and commercial events.", "briefcase", "#0284C7", 0, 15),
+        ("cat-safety", "Public Safety", "public-safety", "Public safety incidents, emergency information, and community safety alerts.", "shield-alert", "#DC2626", 1, 20),
+        ("cat-weather", "Weather & Natural Disasters", "weather-natural-disasters", "Heavy rainfall, flooding, storms, earthquakes, and weather alerts.", "cloud-rain", "#0D9488", 0, 25),
+        ("cat-events", "Events & Celebrations", "events-celebrations", "Festivals, concerts, public gatherings, cultural events, and local celebrations.", "sparkles", "#7C3AED", 0, 30),
+        ("cat-traffic", "Traffic & Transport", "traffic-transport", "Accidents, traffic congestion, road closures, and public transport updates.", "traffic", "#2563EB", 1, 40),
+        ("cat-issues", "Public Issues", "public-issues", "Water supply, electricity, roads, sanitation, and civic infrastructure problems.", "alert-circle", "#EA580C", 1, 45),
+        ("cat-other", "Other News", "other-news", "Interesting local happenings, community stories, and general updates.", "newspaper", "#6366F1", 0, 50),
     ]
     for cid, name, slug, desc, icon, color, allow_anon, order in categories:
         conn.execute(
@@ -426,6 +589,7 @@ def _seed_reference_data(conn: sqlite3.Connection) -> None:
             """,
             (cid, name, slug, desc, icon, color, allow_anon, order),
         )
+    _ensure_category_hierarchy(conn)
 
     # Seed expandable locations with Mumbai & complete Palghar district prioritized
     locations = [

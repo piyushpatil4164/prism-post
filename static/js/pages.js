@@ -11,11 +11,16 @@ import {
   openEvidenceModal,
   openLightbox,
   openModal,
+  openAppealModal,
   openReportModal,
   openShareCardModal,
+  renderGroupedCategoryOptions,
   renderPostCard,
   showToast,
+  splitCategoryHierarchy,
+  SUBCATEGORY_PRESETS,
   verificationBadgeHtml,
+  verificationLabelText,
 } from "./components.js";
 
 export function bindPostInteractions(container, state, reloadFn) {
@@ -687,31 +692,54 @@ export async function renderNearbyPage(container, state, refreshShell) {
 export async function renderCategoriesPage(container, state) {
   const res = await apiFetch("/api/categories");
   state.categories = res.categories;
+  const { pillars, collectDescendants } = splitCategoryHierarchy(state.categories);
+
+  const renderCategoryCard = (c, isChild = false) => `
+    <div class="card" style="border-left:4px solid ${esc(c.color)};">
+      <div class="flex-between">
+        <strong style="font-size:${isChild ? "0.98rem" : "1.05rem"};">${esc(c.name)}</strong>
+        ${state.user ? `
+          <button class="btn ${c.is_following ? "btn-outline" : "btn-teal"} btn-xs" data-follow-cat="${esc(c.id)}" data-following="${c.is_following ? "1" : "0"}">
+            ${c.is_following ? "Following" : "Follow"}
+          </button>
+        ` : ""}
+      </div>
+      <p class="text-sm text-secondary mt-1 mb-2">${esc(c.description)}</p>
+      <div class="flex-between">
+        <span class="text-xs text-muted">${c.posts_count} posts ${c.allow_anonymous ? "&middot; Anonymous eligible" : ""}</span>
+        <button class="btn btn-outline btn-xs" data-browse-cat="${esc(c.id)}">Browse Posts</button>
+      </div>
+    </div>
+  `;
 
   container.innerHTML = `
     <div class="card mb-3">
       <h2 style="margin:0 0 0.25rem;font-size:1.2rem;">News &amp; Community Categories</h2>
-      <p class="text-sm text-muted" style="margin:0;">Follow topics you care about. Categories marked as anonymous-eligible support confidential citizen reporting subject to moderation.</p>
+      <p class="text-sm text-muted" style="margin:0;">Five broad community pillars organize specialized local topics. Topics marked anonymous-eligible support confidential citizen reporting.</p>
     </div>
-    <div class="grid-2">
-      ${state.categories.map((c) => `
-        <div class="card" style="border-left:4px solid ${esc(c.color)};">
-          <div class="flex-between">
-            <strong style="font-size:1.02rem;">${esc(c.name)}</strong>
-            ${state.user ? `
-              <button class="btn ${c.is_following ? "btn-outline" : "btn-teal"} btn-xs" data-follow-cat="${esc(c.id)}" data-following="${c.is_following ? "1" : "0"}">
-                ${c.is_following ? "Following" : "Follow"}
-              </button>
-            ` : ""}
+    ${pillars.map((pillar) => {
+      const children = collectDescendants(pillar.id);
+      return `
+        <div class="card mb-3" style="border-top:3px solid ${esc(pillar.color)};">
+          <div class="flex-between flex-wrap mb-2">
+            <div>
+              <span class="badge" style="background:${esc(pillar.color)}20;color:${esc(pillar.color)};">PILLAR</span>
+              <strong style="font-size:1.08rem;margin-left:0.35rem;">${esc(pillar.name)}</strong>
+              <p class="text-xs text-muted mt-1 mb-0">${esc(pillar.description)}</p>
+            </div>
+            <div class="flex gap-2">
+              ${state.user ? `
+                <button class="btn ${pillar.is_following ? "btn-outline" : "btn-teal"} btn-xs" data-follow-cat="${esc(pillar.id)}" data-following="${pillar.is_following ? "1" : "0"}">
+                  ${pillar.is_following ? "Following" : "Follow Pillar"}
+                </button>
+              ` : ""}
+              <button class="btn btn-outline btn-xs" data-browse-cat="${esc(pillar.id)}">Browse All ${esc(pillar.name)}</button>
+            </div>
           </div>
-          <p class="text-sm text-secondary mt-1 mb-2">${esc(c.description)}</p>
-          <div class="flex-between">
-            <span class="text-xs text-muted">${c.posts_count} posts ${c.allow_anonymous ? "&middot; Anonymous eligible" : ""}</span>
-            <button class="btn btn-outline btn-xs" data-browse-cat="${esc(c.id)}">Browse Posts</button>
-          </div>
+          ${children.length ? `<div class="grid-2 mt-2">${children.map((ch) => renderCategoryCard(ch, true)).join("")}</div>` : renderCategoryCard(pillar, false)}
         </div>
-      `).join("")}
-    </div>
+      `;
+    }).join("")}
   `;
 
   container.querySelectorAll("[data-follow-cat]").forEach((btn) => {
@@ -776,10 +804,9 @@ export async function renderSearchPage(container, state) {
             </select>
           </div>
           <div class="form-group">
-            <label class="form-label">Category</label>
+            <label class="form-label">Category / Pillar</label>
             <select class="select" id="sf-cat">
-              <option value="">All Categories</option>
-              ${state.categories.filter((c) => !c.parent_id).map((c) => `<option value="${esc(c.id)}" ${f.category_id === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+              ${renderGroupedCategoryOptions(state.categories || [], f.category_id, { includeAllLabel: "All Categories", includePillarOption: true })}
             </select>
           </div>
           <div class="form-group">
@@ -822,10 +849,11 @@ export async function renderSearchPage(container, state) {
             <select class="select" id="sf-verif">
               <option value="">Any Status</option>
               <option value="verified" ${f.verification_status === "verified" ? "selected" : ""}>Verified</option>
-              <option value="community_submitted" ${f.verification_status === "community_submitted" ? "selected" : ""}>Community Submitted</option>
+              <option value="community_submitted" ${f.verification_status === "community_submitted" ? "selected" : ""}>Pending Verification</option>
               <option value="under_review" ${f.verification_status === "under_review" ? "selected" : ""}>Under Review</option>
               <option value="disputed" ${f.verification_status === "disputed" ? "selected" : ""}>Disputed</option>
               <option value="corrected" ${f.verification_status === "corrected" ? "selected" : ""}>Corrected</option>
+              <option value="false_misleading" ${f.verification_status === "false_misleading" ? "selected" : ""}>False / Misleading</option>
             </select>
           </div>
           <div class="form-group">
@@ -860,20 +888,28 @@ export async function renderSearchPage(container, state) {
 
   function syncSubcategoryOptions(selectedVal) {
     const parentCat = selCat.value;
-    const opts = childCats.filter((c) => !parentCat || c.parent_id === parentCat);
-    const civicIssueSubs = (!parentCat || parentCat === "cat-issues")
-      ? [
-          { val: "damaged_roads", label: "Civic: Damaged Roads" },
-          { val: "water_supply", label: "Civic: Water Supply" },
-          { val: "electricity", label: "Civic: Electricity" },
-          { val: "garbage", label: "Civic: Garbage" },
-          { val: "drainage", label: "Civic: Drainage" },
-          { val: "streetlights", label: "Civic: Streetlights" },
-        ]
-      : [];
+    const { collectDescendants } = splitCategoryHierarchy(state.categories || []);
+    const descCats = parentCat ? collectDescendants(parentCat) : childCats;
+    const presetList = parentCat
+      ? (SUBCATEGORY_PRESETS[parentCat] || (parentCat === "cat-pillar-civic-issues" ? [...SUBCATEGORY_PRESETS["cat-issues"], ...SUBCATEGORY_PRESETS["cat-traffic"]] : []))
+      : [...SUBCATEGORY_PRESETS["cat-issues"], ...SUBCATEGORY_PRESETS["cat-traffic"], ...SUBCATEGORY_PRESETS["cat-weather"]];
+
+    const seen = new Set();
+    const merged = [];
+    for (const c of descCats) {
+      if (!seen.has(c.slug)) {
+        seen.add(c.slug);
+        merged.push({ val: c.slug, label: c.name });
+      }
+    }
+    for (const p of presetList) {
+      if (!seen.has(p.val)) {
+        seen.add(p.val);
+        merged.push(p);
+      }
+    }
     selSubcat.innerHTML = `<option value="">All Subcategories</option>` +
-      opts.map((c) => `<option value="${esc(c.slug)}" ${selectedVal === c.slug || selectedVal === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("") +
-      civicIssueSubs.map((s) => `<option value="${esc(s.val)}" ${selectedVal === s.val ? "selected" : ""}>${esc(s.label)}</option>`).join("");
+      merged.map((o) => `<option value="${esc(o.val)}" ${selectedVal === o.val ? "selected" : ""}>${esc(o.label)}</option>`).join("");
   }
 
   function syncLocationCascade(desiredState, desiredCity, desiredLoc) {
@@ -1289,12 +1325,15 @@ export async function renderProfilePage(container, state, targetUsername, refres
 
   let savedPosts = [];
   let savedStories = [];
+  let appealsData = null;
   if (p.is_self && activeTab === "saved") {
     const sRes = await apiFetch("/api/users/me/saved");
     savedPosts = sRes.posts;
   } else if (p.is_self && activeTab === "saved_stories") {
     const stRes = await apiFetch("/api/stories?saved=1");
     savedStories = stRes.stories;
+  } else if (p.is_self && activeTab === "appeals") {
+    appealsData = await apiFetch("/api/appeals");
   }
 
   const rep = p.reputation || {};
@@ -1342,11 +1381,50 @@ export async function renderProfilePage(container, state, targetUsername, refres
         <button class="tab-btn ${activeTab === "posts" ? "active" : ""}" data-ptab="posts">Published Posts</button>
         <button class="tab-btn ${activeTab === "saved" ? "active" : ""}" data-ptab="saved">Saved Posts (Private)</button>
         <button class="tab-btn ${activeTab === "saved_stories" ? "active" : ""}" data-ptab="saved_stories">Saved Stories</button>
+        <button class="tab-btn ${activeTab === "appeals" ? "active" : ""}" data-ptab="appeals">My Appeals &amp; Disputes</button>
       </div>
     ` : ""}
 
     <div id="profile-posts-list">
-      ${activeTab === "saved_stories"
+      ${activeTab === "appeals" && p.is_self ? `
+        <div class="card mb-3">
+          <h3 style="margin:0 0 0.35rem;font-size:1rem;">Submit a Moderation Appeal</h3>
+          <p class="text-xs text-muted mb-2">Contest a flagged, disputed, rejected, or removed submission. Duplicate pending appeals are blocked automatically.</p>
+          ${appealsData && appealsData.eligible_targets.length ? `
+            <form id="profile-appeal-form">
+              <div class="form-group">
+                <label class="form-label" for="prof-appeal-target">Eligible Submission</label>
+                <select class="select" id="prof-appeal-target" required>
+                  ${appealsData.eligible_targets.map((t) => `<option value="${esc(t.target_type)}|${esc(t.target_id)}">[${esc(t.target_type.replace("_", " ").toUpperCase())} &middot; ${esc(t.status_label)}] ${esc(t.label)}</option>`).join("")}
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="form-label" for="prof-appeal-reason">Appeal Reason (5–1500 chars)</label>
+                <textarea class="textarea" id="prof-appeal-reason" required minlength="5" maxlength="1500" placeholder="Provide supporting facts or explanation for moderators..."></textarea>
+              </div>
+              <button class="btn btn-primary btn-sm" type="submit">Submit Appeal</button>
+            </form>
+          ` : `<div class="text-sm text-muted">No flagged or removed items currently awaiting an appeal.</div>`}
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Submitted Appeals (${appealsData ? appealsData.appeals.length : 0})</h3>
+          ${appealsData && appealsData.appeals.length ? appealsData.appeals.map((a) => `
+            <div class="comment-item">
+              <div class="flex-between flex-wrap">
+                <div>
+                  <span class="badge">${esc(a.target_type.replace("_", " "))}</span>
+                  <strong class="text-sm">${esc(a.target_label || a.target_id)}</strong>
+                </div>
+                <span class="badge badge-${a.status === "approved" ? "verified" : a.status === "rejected" ? "disputed" : "under_review"}">${esc(a.status.toUpperCase())}</span>
+              </div>
+              <p class="text-sm mt-1 mb-1">${esc(a.reason)}</p>
+              ${a.reviewer_notes ? `<div class="text-xs" style="color:var(--brand-violet);">Moderator note${a.reviewer_username ? ` (@${esc(a.reviewer_username)})` : ""}: ${esc(a.reviewer_notes)}</div>` : ""}
+              <div class="text-xs text-muted mt-1">Submitted ${timeAgo(a.created_at)}</div>
+            </div>
+          `).join("") : `<div class="text-sm text-muted">You have not submitted any appeals yet.</div>`}
+        </div>
+      ` : activeTab === "saved_stories"
         ? (savedStories.length
             ? savedStories.map((st) => `<div class="card mb-2" style="cursor:pointer;" data-hash-nav="#stories/${esc(st.id)}"><strong>${esc(st.title)}</strong><div class="text-xs text-muted">${esc(st.location_name)} &middot; ${st.updates_count} updates</div></div>`).join("")
             : `<div class="card text-sm text-muted">No saved stories yet.</div>`)
@@ -1357,7 +1435,29 @@ export async function renderProfilePage(container, state, targetUsername, refres
     </div>
   `;
 
-  bindPostInteractions(container.querySelector("#profile-posts-list"), state, () => renderProfilePage(container, state, uname, refreshShell));
+  if (activeTab === "appeals" && p.is_self) {
+    const appForm = container.querySelector("#profile-appeal-form");
+    if (appForm) {
+      appForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const rawTarget = container.querySelector("#prof-appeal-target").value;
+        const [target_type, target_id] = rawTarget.split("|");
+        const reason = container.querySelector("#prof-appeal-reason").value.trim();
+        try {
+          await apiFetch("/api/appeals", {
+            method: "POST",
+            body: { target_type, target_id, reason },
+          });
+          showToast("Appeal submitted for moderator review!", "success");
+          renderProfilePage(container, state, uname, refreshShell);
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      };
+    }
+  } else {
+    bindPostInteractions(container.querySelector("#profile-posts-list"), state, () => renderProfilePage(container, state, uname, refreshShell));
+  }
 
   container.querySelectorAll("[data-ptab]").forEach((b) => {
     b.onclick = () => {
@@ -1543,44 +1643,77 @@ export async function renderAdminPage(container, state) {
     return;
   }
 
-  const [overview, postsRes, reportsRes, usersRes, evRes, ecoRes, setRes] = await Promise.all([
-    apiFetch("/api/admin/overview"),
-    apiFetch("/api/admin/posts"),
-    apiFetch("/api/admin/reports"),
-    apiFetch("/api/admin/users"),
-    apiFetch("/api/admin/evidence"),
-    apiFetch("/api/admin/ecosystem"),
-    apiFetch("/api/admin/settings"),
-  ]);
+  const isAdmin = state.user.role === "admin";
+  const workspace = isAdmin ? (state.adminWorkspace || "moderator") : "moderator";
+  state.adminWorkspace = workspace;
+
+  const modTabs = ["posts", "reports", "evidence", "ecosystem", "appeals"];
+  const adminTabs = ["coverage", "users", "settings", "backups"];
+  const validTabs = workspace === "admin" && isAdmin ? adminTabs : modTabs;
+  let activeTab = state.adminTab;
+  if (!validTabs.includes(activeTab)) {
+    activeTab = validTabs[0];
+    state.adminTab = activeTab;
+  }
+
+  const overview = await apiFetch("/api/admin/overview");
   const s = overview.stats;
   const an = overview.analytics || { top_locations: [], top_categories: [] };
-  const activeTab = state.adminTab || "posts";
 
   container.innerHTML = `
     <div class="card mb-3">
-      <h2 style="margin:0 0 0.25rem;font-size:1.25rem;">Prism Post Moderation &amp; Admin Desk</h2>
-      <div class="text-xs text-muted">Role: <strong>${esc(state.user.role.toUpperCase())}</strong> &middot; Server-enforced authorization &amp; audit trail</div>
-      <div class="grid-4 mt-3">
+      <div class="flex-between flex-wrap mb-2">
+        <div>
+          <h2 style="margin:0 0 0.2rem;font-size:1.25rem;">${workspace === "admin" ? "Admin Console" : "Moderator Queue"}</h2>
+          <div class="text-xs text-muted">Role: <strong>${esc(state.user.role.toUpperCase())}</strong> &middot; Server-enforced permissions &amp; audit trail</div>
+        </div>
+        ${isAdmin ? `
+          <div class="flex gap-2" id="admin-workspace-switch">
+            <button type="button" class="btn ${workspace === "moderator" ? "btn-primary" : "btn-outline"} btn-sm" id="ws-mod-btn">Moderator Queue</button>
+            <button type="button" class="btn ${workspace === "admin" ? "btn-primary" : "btn-outline"} btn-sm" id="ws-admin-btn">Admin Console</button>
+          </div>
+        ` : ""}
+      </div>
+      <div class="grid-4 mt-2">
         <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Users / Posts</div><strong style="font-size:1.15rem;">${s.total_users} / ${s.total_posts}</strong></div>
-        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Pending Reports / Evidence</div><strong style="font-size:1.15rem;color:var(--danger);">${s.pending_reports} / ${s.pending_evidence || 0}</strong></div>
-        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Stories / Open Civic</div><strong style="font-size:1.15rem;">${s.developing_stories || 0} / ${s.open_civic_issues || 0}</strong></div>
-        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Groups / Events (${s.pending_events || 0} pending) / Polls</div><strong style="font-size:1.15rem;">${s.total_groups || 0} / ${s.total_events || 0} / ${s.total_polls || 0}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Reports / Evidence</div><strong style="font-size:1.15rem;color:var(--danger);">${s.pending_reports} / ${s.pending_evidence || 0}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Stories / Civic / Events (${s.pending_events || 0} pending)</div><strong style="font-size:1.15rem;">${s.developing_stories || 0} / ${s.open_civic_issues || 0} / ${s.total_events || 0}</strong></div>
+        <div class="card" style="padding:0.75rem;"><div class="text-xs text-muted">Pending Appeals / Backups</div><strong style="font-size:1.15rem;">${s.pending_appeals || 0} / ${esc(s.backup_health || "ok")}</strong></div>
       </div>
     </div>
 
-    <div class="tab-bar">
-      <button class="tab-btn ${activeTab === "posts" ? "active" : ""}" data-admtab="posts">Posts &amp; Verification</button>
-      <button class="tab-btn ${activeTab === "evidence" ? "active" : ""}" data-admtab="evidence">Evidence &amp; Corrections (${s.pending_evidence || 0})</button>
-      <button class="tab-btn ${activeTab === "reports" ? "active" : ""}" data-admtab="reports">Reports (${s.pending_reports})</button>
-      <button class="tab-btn ${activeTab === "ecosystem" ? "active" : ""}" data-admtab="ecosystem">Stories, Civic, Events (${s.pending_events || 0}) &amp; Appeals</button>
-      <button class="tab-btn ${activeTab === "users" ? "active" : ""}" data-admtab="users">Users &amp; Badges</button>
-      <button class="tab-btn ${activeTab === "analytics" ? "active" : ""}" data-admtab="analytics">Analytics &amp; Config</button>
-      ${state.user.role === "admin" ? `<button class="tab-btn ${activeTab === "coverage" ? "active" : ""}" data-admtab="coverage">Locations &amp; Categories</button>` : ""}
-      <button class="tab-btn ${activeTab === "audit" ? "active" : ""}" data-admtab="audit">Audit Log</button>
-    </div>
+    ${workspace === "moderator" ? `
+      <div class="tab-bar">
+        <button class="tab-btn ${activeTab === "posts" ? "active" : ""}" data-admtab="posts">Post Verification</button>
+        <button class="tab-btn ${activeTab === "reports" ? "active" : ""}" data-admtab="reports">Reports (${s.pending_reports})</button>
+        <button class="tab-btn ${activeTab === "evidence" ? "active" : ""}" data-admtab="evidence">Evidence &amp; Corrections (${s.pending_evidence || 0})</button>
+        <button class="tab-btn ${activeTab === "ecosystem" ? "active" : ""}" data-admtab="ecosystem">Stories, Civic &amp; Events (${s.pending_events || 0})</button>
+        <button class="tab-btn ${activeTab === "appeals" ? "active" : ""}" data-admtab="appeals">Appeals (${s.pending_appeals || 0})</button>
+      </div>
+    ` : `
+      <div class="tab-bar">
+        <button class="tab-btn ${activeTab === "coverage" ? "active" : ""}" data-admtab="coverage">Categories &amp; Locations</button>
+        <button class="tab-btn ${activeTab === "users" ? "active" : ""}" data-admtab="users">Users &amp; Roles</button>
+        <button class="tab-btn ${activeTab === "settings" ? "active" : ""}" data-admtab="settings">Settings &amp; Analytics</button>
+        <button class="tab-btn ${activeTab === "backups" ? "active" : ""}" data-admtab="backups">Backups &amp; Audit</button>
+      </div>
+    `}
 
-    <div id="admin-tab-body"></div>
+    <div id="admin-tab-body"><div class="card text-sm text-muted">Loading section...</div></div>
   `;
+
+  if (isAdmin) {
+    container.querySelector("#ws-mod-btn").onclick = () => {
+      state.adminWorkspace = "moderator";
+      state.adminTab = "posts";
+      renderAdminPage(container, state);
+    };
+    container.querySelector("#ws-admin-btn").onclick = () => {
+      state.adminWorkspace = "admin";
+      state.adminTab = "coverage";
+      renderAdminPage(container, state);
+    };
+  }
 
   container.querySelectorAll("[data-admtab]").forEach((b) => {
     b.onclick = () => {
@@ -1592,34 +1725,60 @@ export async function renderAdminPage(container, state) {
   const body = container.querySelector("#admin-tab-body");
 
   if (activeTab === "posts") {
-    body.innerHTML = postsRes.posts.map((p) => `
-      <div class="card mb-2">
-        <div class="flex-between flex-wrap">
-          <div>
-            <strong>${esc(p.caption)}</strong>
-            <div class="text-xs text-muted">
-              ${p.is_anonymous ? `Anonymous (Audit: @${esc(p.author.mod_attributed_username || "hidden")})` : `@${esc(p.author.username)}`}
-              &middot; ${esc(p.location.label)} &middot; ${esc(p.category.name)} &middot; Status: <strong>${esc(p.verification_status)}</strong>
+    const statusQ = state.adminPostStatusFilter || "";
+    const postsRes = await apiFetch(statusQ ? `/api/admin/posts?status=${encodeURIComponent(statusQ)}` : "/api/admin/posts");
+    body.innerHTML = `
+      <div class="card mb-3 flex-between flex-wrap">
+        <strong class="text-sm">Post Verification Queue (${postsRes.posts.length})</strong>
+        <select class="select select-compact" id="adm-post-status-filter" aria-label="Filter posts by verification status">
+          <option value="" ${!statusQ ? "selected" : ""}>All Statuses</option>
+          <option value="community_submitted" ${statusQ === "community_submitted" ? "selected" : ""}>Pending Verification</option>
+          <option value="under_review" ${statusQ === "under_review" ? "selected" : ""}>Under Review</option>
+          <option value="verified" ${statusQ === "verified" ? "selected" : ""}>Verified</option>
+          <option value="disputed" ${statusQ === "disputed" ? "selected" : ""}>Disputed</option>
+          <option value="corrected" ${statusQ === "corrected" ? "selected" : ""}>Corrected</option>
+          <option value="false_misleading" ${statusQ === "false_misleading" ? "selected" : ""}>False / Misleading</option>
+        </select>
+      </div>
+      ${postsRes.posts.map((p) => `
+        <div class="card mb-2">
+          <div class="flex-between flex-wrap mb-1">
+            <div>
+              <strong>${esc(p.caption)}</strong>
+              <div class="text-xs text-muted">
+                ${p.is_anonymous ? `Anonymous (Audit: @${esc(p.author.mod_attributed_username || "hidden")})` : `@${esc(p.author.username)}`}
+                &middot; ${esc(p.location.label)} &middot; ${esc(p.category.name)}
+              </div>
             </div>
+            ${verificationBadgeHtml(p.verification_status)}
           </div>
-          <div class="flex gap-2 flex-wrap">
+          <div class="flex gap-2 flex-wrap mt-2">
+            <input class="input" style="flex:1;min-width:190px;padding:0.3rem 0.55rem;font-size:0.8rem;" placeholder="Optional moderator notes sent to author..." data-post-notes="${esc(p.id)}" />
             <button class="btn btn-teal btn-xs" data-adm-verify="${esc(p.id)}" data-st="verified">Verify</button>
             <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="under_review">Under Review</button>
             <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="disputed">Disputed</button>
             <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="corrected">Corrected</button>
-            <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="community_submitted">Community</button>
+            <button class="btn btn-danger btn-xs" data-adm-verify="${esc(p.id)}" data-st="false_misleading">False / Misleading</button>
+            <button class="btn btn-outline btn-xs" data-adm-verify="${esc(p.id)}" data-st="community_submitted">Pending Verification</button>
             <button class="btn ${p.is_breaking ? "btn-danger" : "btn-outline"} btn-xs" data-adm-breaking="${esc(p.id)}" data-val="${p.is_breaking ? "0" : "1"}">${p.is_breaking ? "Unset Breaking" : "Breaking"}</button>
             <button class="btn btn-outline btn-xs" data-adm-sens="${esc(p.id)}" data-val="${p.is_sensitive ? "0" : "1"}">${p.is_sensitive ? "Unblur" : "Blur Sensitive"}</button>
             <button class="btn btn-danger btn-xs" data-adm-remove="${esc(p.id)}" data-val="${p.visibility === "removed" ? "0" : "1"}">${p.visibility === "removed" ? "Restore" : "Remove"}</button>
           </div>
         </div>
-      </div>
-    `).join("");
+      `).join("") || `<div class="card text-sm text-muted">No posts match this filter.</div>`}
+    `;
 
+    body.querySelector("#adm-post-status-filter").onchange = (ev) => {
+      state.adminPostStatusFilter = ev.target.value;
+      renderAdminPage(container, state);
+    };
     body.querySelectorAll("[data-adm-verify]").forEach((b) => {
       b.onclick = async () => {
-        await apiFetch(`/api/admin/posts/${b.dataset.admVerify}/verify`, { method: "POST", body: { verification_status: b.dataset.st } });
-        showToast(`Status updated to ${b.dataset.st}`, "success");
+        const pid = b.dataset.admVerify;
+        const notesEl = body.querySelector(`[data-post-notes="${pid}"]`);
+        const notes = notesEl ? notesEl.value.trim() : "";
+        await apiFetch(`/api/admin/posts/${pid}/verify`, { method: "POST", body: { verification_status: b.dataset.st, notes } });
+        showToast(`Status updated to ${verificationLabelText(b.dataset.st)}`, "success");
         renderAdminPage(container, state);
       };
     });
@@ -1637,11 +1796,15 @@ export async function renderAdminPage(container, state) {
     });
     body.querySelectorAll("[data-adm-remove]").forEach((b) => {
       b.onclick = async () => {
-        await apiFetch(`/api/admin/posts/${b.dataset.admRemove}/remove`, { method: "POST", body: { removed: b.dataset.val === "1" } });
+        const pid = b.dataset.admRemove;
+        const notesEl = body.querySelector(`[data-post-notes="${pid}"]`);
+        const reason = notesEl ? notesEl.value.trim() : "";
+        await apiFetch(`/api/admin/posts/${pid}/remove`, { method: "POST", body: { removed: b.dataset.val === "1", reason } });
         renderAdminPage(container, state);
       };
     });
   } else if (activeTab === "evidence") {
+    const evRes = await apiFetch("/api/admin/evidence");
     body.innerHTML = evRes.evidence.length ? evRes.evidence.map((e) => `
       <div class="card mb-2">
         <div class="flex-between flex-wrap">
@@ -1666,6 +1829,7 @@ export async function renderAdminPage(container, state) {
       };
     });
   } else if (activeTab === "ecosystem") {
+    const ecoRes = await apiFetch("/api/admin/ecosystem");
     const evtBadge = (st) => {
       if (st === "approved") return "verified";
       if (st === "rejected" || st === "removed") return "disputed";
@@ -1710,22 +1874,13 @@ export async function renderAdminPage(container, state) {
           `).join("") || `<span class="text-xs text-muted">None.</span>`}
         </div>
         <div class="card">
-          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Civic Watch &amp; Appeals</h3>
+          <h3 style="margin:0 0 0.65rem;font-size:1rem;">Civic Watch Issues (${ecoRes.civic_issues.length})</h3>
           ${ecoRes.civic_issues.map((c) => `
             <div class="flex-between mb-2">
               <span class="text-xs">Civic: <strong>${esc(c.title)}</strong> (${esc(c.status)})</span>
               <a href="#civic/${esc(c.id)}" class="btn btn-outline btn-xs">Manage</a>
             </div>
-          `).join("")}
-          ${ecoRes.appeals.map((a) => `
-            <div class="flex-between mb-2">
-              <span class="text-xs">Appeal (@${esc(a.username)}): ${esc(a.reason.slice(0, 50))} [${esc(a.status)}]</span>
-              <div class="flex gap-1">
-                <button class="btn btn-teal btn-xs" data-eco-act="appeal" data-id="${esc(a.id)}" data-body='{"status":"approved"}'>Approve</button>
-                <button class="btn btn-outline btn-xs" data-eco-act="appeal" data-id="${esc(a.id)}" data-body='{"status":"rejected"}'>Reject</button>
-              </div>
-            </div>
-          `).join("")}
+          `).join("") || `<span class="text-xs text-muted">None.</span>`}
         </div>
       </div>
     `;
@@ -1752,52 +1907,47 @@ export async function renderAdminPage(container, state) {
         renderAdminPage(container, state);
       };
     });
-  } else if (activeTab === "analytics") {
-    const cfg = setRes.settings || {};
+  } else if (activeTab === "appeals") {
+    const ecoRes = await apiFetch("/api/admin/ecosystem");
     body.innerHTML = `
-      <div class="grid-2 mb-3">
-        <div class="card">
-          <h3 style="margin:0 0 0.6rem;font-size:1rem;">Most Active Locations</h3>
-          ${an.top_locations.map((l) => `<div class="flex-between text-sm mb-1"><span>${esc(l.name)}</span><strong>${l.posts_count} posts</strong></div>`).join("")}
-        </div>
-        <div class="card">
-          <h3 style="margin:0 0 0.6rem;font-size:1rem;">Most Active Categories</h3>
-          ${an.top_categories.map((c) => `<div class="flex-between text-sm mb-1"><span>${esc(c.name)}</span><strong>${c.posts_count} posts</strong></div>`).join("")}
-        </div>
+      <div class="card">
+        <h3 style="margin:0 0 0.65rem;font-size:1rem;">Appeals Review Queue (${ecoRes.appeals.length})</h3>
+        ${ecoRes.appeals.length ? ecoRes.appeals.map((a) => `
+          <div class="comment-item">
+            <div class="flex-between flex-wrap mb-1">
+              <div>
+                <span class="badge">${esc(a.target_type.replace("_", " "))}</span>
+                <strong class="text-sm">@${esc(a.username)}</strong>
+                <span class="text-xs text-muted">&middot; Target: ${esc(a.target_id)}</span>
+              </div>
+              <span class="badge badge-${a.status === "approved" ? "verified" : a.status === "rejected" ? "disputed" : "under_review"}">${esc(a.status.toUpperCase())}</span>
+            </div>
+            <p class="text-sm mt-1 mb-1">${esc(a.reason)}</p>
+            ${a.reviewer_notes ? `<div class="text-xs mb-1" style="color:var(--brand-violet);">Previous notes: ${esc(a.reviewer_notes)}</div>` : ""}
+            <div class="flex gap-2 flex-wrap mt-1">
+              <input class="input" style="flex:1;min-width:190px;padding:0.3rem 0.55rem;font-size:0.8rem;" placeholder="Optional reviewer notes for appellant..." data-appeal-notes="${esc(a.id)}" value="${esc(a.reviewer_notes || "")}" />
+              <button class="btn btn-teal btn-xs" data-app-rev="${esc(a.id)}" data-st="approved">Approve Appeal</button>
+              <button class="btn btn-danger btn-xs" data-app-rev="${esc(a.id)}" data-st="rejected">Reject Appeal</button>
+            </div>
+          </div>
+        `).join("") : `<p class="text-sm text-muted">No moderation appeals submitted yet.</p>`}
       </div>
-      ${state.user.role === "admin" ? `
-        <div class="card">
-          <h3 style="margin:0 0 0.75rem;font-size:1rem;">Language &amp; AI Feature Configuration</h3>
-          <form id="adm-settings-form">
-            <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_enabled" ${cfg.ai_enabled === "1" ? "checked" : ""} /> Enable AI News Summaries &amp; Context Assistant</label>
-            <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_auto_suggest_category" ${cfg.ai_auto_suggest_category === "1" ? "checked" : ""} /> Enable AI Category Suggestions</label>
-            <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_duplicate_detection" ${cfg.ai_duplicate_detection === "1" ? "checked" : ""} /> Enable Duplicate Report Detection</label>
-            <div class="form-group mt-2"><label class="form-label">Supported Languages (comma-separated)</label><input class="input" name="supported_languages" value="${esc(cfg.supported_languages || "en,hi,mr")}" /></div>
-            <button class="btn btn-primary btn-sm" type="submit">Save Platform Settings</button>
-          </form>
-        </div>
-      ` : ""}
     `;
-    const sf = body.querySelector("#adm-settings-form");
-    if (sf) {
-      sf.onsubmit = async (ev) => {
-        ev.preventDefault();
-        const fd = new FormData(sf);
-        await apiFetch("/api/admin/settings", {
-          method: "PUT",
-          body: {
-            settings: {
-              ai_enabled: fd.get("ai_enabled") === "on" ? "1" : "0",
-              ai_auto_suggest_category: fd.get("ai_auto_suggest_category") === "on" ? "1" : "0",
-              ai_duplicate_detection: fd.get("ai_duplicate_detection") === "on" ? "1" : "0",
-              supported_languages: fd.get("supported_languages"),
-            },
-          },
+    body.querySelectorAll("[data-app-rev]").forEach((b) => {
+      b.onclick = async () => {
+        const aid = b.dataset.appRev;
+        const notesEl = body.querySelector(`[data-appeal-notes="${aid}"]`);
+        const reviewer_notes = notesEl ? notesEl.value.trim() : "";
+        await apiFetch(`/api/admin/ecosystem/appeal/${aid}`, {
+          method: "POST",
+          body: { status: b.dataset.st, reviewer_notes },
         });
-        showToast("Platform settings saved!", "success");
+        showToast(`Appeal ${b.dataset.st}. Appellant notified.`, "success");
+        renderAdminPage(container, state);
       };
-    }
+    });
   } else if (activeTab === "reports") {
+    const reportsRes = await apiFetch("/api/admin/reports");
     body.innerHTML = reportsRes.reports.length ? reportsRes.reports.map((r) => `
       <div class="card mb-2">
         <div class="flex-between flex-wrap">
@@ -1821,7 +1971,49 @@ export async function renderAdminPage(container, state) {
         renderAdminPage(container, state);
       };
     });
-  } else if (activeTab === "users") {
+  } else if (activeTab === "settings" && isAdmin) {
+    const setRes = await apiFetch("/api/admin/settings");
+    const cfg = setRes.settings || {};
+    body.innerHTML = `
+      <div class="grid-2 mb-3">
+        <div class="card">
+          <h3 style="margin:0 0 0.6rem;font-size:1rem;">Most Active Locations</h3>
+          ${an.top_locations.map((l) => `<div class="flex-between text-sm mb-1"><span>${esc(l.name)}</span><strong>${l.posts_count} posts</strong></div>`).join("")}
+        </div>
+        <div class="card">
+          <h3 style="margin:0 0 0.6rem;font-size:1rem;">Most Active Categories</h3>
+          ${an.top_categories.map((c) => `<div class="flex-between text-sm mb-1"><span>${esc(c.name)}</span><strong>${c.posts_count} posts</strong></div>`).join("")}
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 0.75rem;font-size:1rem;">Language &amp; AI Feature Configuration</h3>
+        <form id="adm-settings-form">
+          <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_enabled" ${cfg.ai_enabled === "1" ? "checked" : ""} /> Enable AI News Summaries &amp; Context Assistant</label>
+          <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_auto_suggest_category" ${cfg.ai_auto_suggest_category === "1" ? "checked" : ""} /> Enable AI Category Suggestions</label>
+          <label class="flex-center text-sm mb-2"><input type="checkbox" name="ai_duplicate_detection" ${cfg.ai_duplicate_detection === "1" ? "checked" : ""} /> Enable Duplicate Report Detection</label>
+          <div class="form-group mt-2"><label class="form-label">Supported Languages (comma-separated)</label><input class="input" name="supported_languages" value="${esc(cfg.supported_languages || "en,hi,mr")}" /></div>
+          <button class="btn btn-primary btn-sm" type="submit">Save Platform Settings</button>
+        </form>
+      </div>
+    `;
+    body.querySelector("#adm-settings-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      await apiFetch("/api/admin/settings", {
+        method: "PUT",
+        body: {
+          settings: {
+            ai_enabled: fd.get("ai_enabled") === "on" ? "1" : "0",
+            ai_auto_suggest_category: fd.get("ai_auto_suggest_category") === "on" ? "1" : "0",
+            ai_duplicate_detection: fd.get("ai_duplicate_detection") === "on" ? "1" : "0",
+            supported_languages: fd.get("supported_languages"),
+          },
+        },
+      });
+      showToast("Platform settings saved!", "success");
+    };
+  } else if (activeTab === "users" && isAdmin) {
+    const usersRes = await apiFetch("/api/admin/users");
     body.innerHTML = `
       <div class="card table-wrap">
         <table class="data-table">
@@ -1830,17 +2022,21 @@ export async function renderAdminPage(container, state) {
             ${usersRes.users.map((u) => `
               <tr>
                 <td><strong>${esc(u.display_name)}</strong><br><span class="text-xs text-muted">@${esc(u.username)} &middot; ${esc(u.email)}</span></td>
-                <td>${esc(u.role)}</td>
+                <td>
+                  <select class="select select-compact" data-u-role="${esc(u.id)}" aria-label="Role for ${esc(u.username)}">
+                    <option value="user" ${u.role === "user" ? "selected" : ""}>user</option>
+                    <option value="moderator" ${u.role === "moderator" ? "selected" : ""}>moderator</option>
+                    <option value="admin" ${u.role === "admin" ? "selected" : ""}>admin</option>
+                  </select>
+                </td>
                 <td>${u.is_banned ? "Banned" : u.is_suspended ? "Suspended" : "Active"} ${u.is_verified_badge ? "&middot; Verified" : ""}</td>
                 <td>${u.posts_count}</td>
                 <td>
                   <div class="flex gap-2 flex-wrap">
                     <button class="btn btn-outline btn-xs" data-u-susp="${esc(u.id)}" data-val="${u.is_suspended ? "0" : "1"}">${u.is_suspended ? "Unsuspend" : "Suspend"}</button>
-                    ${state.user.role === "admin" ? `
-                      <button class="btn btn-outline btn-xs" data-u-badge="${esc(u.id)}" data-val="${u.is_verified_badge ? "0" : "1"}">${u.is_verified_badge ? "Revoke Verified" : "Verify Account"}</button>
-                      <button class="btn btn-teal btn-xs" data-u-repbadge="${esc(u.id)}" data-u-name="${esc(u.username)}">Grant Reporter Badge</button>
-                      <button class="btn btn-danger btn-xs" data-u-ban="${esc(u.id)}" data-val="${u.is_banned ? "0" : "1"}">${u.is_banned ? "Unban" : "Ban"}</button>
-                    ` : ""}
+                    <button class="btn btn-outline btn-xs" data-u-badge="${esc(u.id)}" data-val="${u.is_verified_badge ? "0" : "1"}">${u.is_verified_badge ? "Revoke Verified" : "Verify Account"}</button>
+                    <button class="btn btn-teal btn-xs" data-u-repbadge="${esc(u.id)}" data-u-name="${esc(u.username)}">Grant Reporter Badge</button>
+                    <button class="btn btn-danger btn-xs" data-u-ban="${esc(u.id)}" data-val="${u.is_banned ? "0" : "1"}">${u.is_banned ? "Unban" : "Ban"}</button>
                   </div>
                 </td>
               </tr>
@@ -1849,6 +2045,18 @@ export async function renderAdminPage(container, state) {
         </table>
       </div>
     `;
+    body.querySelectorAll("[data-u-role]").forEach((sel) => {
+      sel.onchange = async () => {
+        try {
+          await apiFetch(`/api/admin/users/${sel.dataset.uRole}/role`, { method: "POST", body: { role: sel.value } });
+          showToast(`Updated role to ${sel.value}`, "success");
+          renderAdminPage(container, state);
+        } catch (err) {
+          showToast(err.message, "error");
+          renderAdminPage(container, state);
+        }
+      };
+    });
     body.querySelectorAll("[data-u-susp]").forEach((b) => {
       b.onclick = async () => {
         await apiFetch(`/api/admin/users/${b.dataset.uSusp}/suspend`, { method: "POST", body: { suspended: b.dataset.val === "1" } });
@@ -1932,9 +2140,14 @@ export async function renderAdminPage(container, state) {
         renderAdminPage(container, state);
       };
     });
-  } else if (activeTab === "coverage" && state.user.role === "admin") {
+  } else if (activeTab === "coverage" && isAdmin) {
+    const [catsRes, locsRes] = await Promise.all([apiFetch("/api/categories"), apiFetch("/api/locations")]);
+    state.categories = catsRes.categories;
+    state.locations = locsRes.locations;
+    const { pillars, collectDescendants } = splitCategoryHierarchy(state.categories);
+
     body.innerHTML = `
-      <div class="grid-2">
+      <div class="grid-2 mb-3">
         <div class="card">
           <h3 style="margin:0 0 0.75rem;font-size:1rem;">Add Coverage Location</h3>
           <form id="add-loc-form">
@@ -1953,8 +2166,15 @@ export async function renderAdminPage(container, state) {
         </div>
 
         <div class="card">
-          <h3 style="margin:0 0 0.75rem;font-size:1rem;">Add Post Category</h3>
+          <h3 style="margin:0 0 0.75rem;font-size:1rem;">Add Category / Subcategory</h3>
           <form id="add-cat-form">
+            <div class="form-group">
+              <label class="form-label">Parent Pillar / Category</label>
+              <select class="select" name="parent_id">
+                <option value="">Top-Level Pillar</option>
+                ${state.categories.map((c) => `<option value="${esc(c.id)}" ${c.id === "cat-pillar-civic-issues" ? "selected" : ""}>${c.parent_id ? "↳ " : ""}${esc(c.name)}</option>`).join("")}
+              </select>
+            </div>
             <div class="form-group"><label class="form-label">Category Name</label><input class="input" name="name" required placeholder="e.g., Environment &amp; Heritage" /></div>
             <div class="form-group"><label class="form-label">Description</label><textarea class="textarea" name="description"></textarea></div>
             <div class="form-group"><label class="form-label">Accent Color</label><input class="input" type="color" name="color" value="#0d9488" /></div>
@@ -1963,7 +2183,78 @@ export async function renderAdminPage(container, state) {
           </form>
         </div>
       </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 0.75rem;font-size:1rem;">Category Hierarchy (${state.categories.length})</h3>
+        ${pillars.map((p) => {
+          const kids = collectDescendants(p.id);
+          return `
+            <div class="comment-item">
+              <div class="flex-between">
+                <div><span class="badge" style="background:${esc(p.color)}20;color:${esc(p.color)};">PILLAR</span> <strong>${esc(p.name)}</strong> <span class="text-xs text-muted">(${esc(p.id)})</span></div>
+                <button class="btn btn-ghost btn-xs" data-edit-cat="${esc(p.id)}">Edit</button>
+              </div>
+              ${kids.map((k) => `
+                <div class="flex-between mt-1" style="padding-left:${(k.depth + 1) * 1}rem;">
+                  <span class="text-sm">&rdsh; ${esc(k.name)} <span class="text-xs text-muted">(${esc(k.id)}${k.allow_anonymous ? " &middot; Anon eligible" : ""})</span></span>
+                  <div class="flex-center gap-2">
+                    <span class="text-xs text-muted">${k.posts_count} posts</span>
+                    <button class="btn btn-ghost btn-xs" data-edit-cat="${esc(k.id)}">Edit</button>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          `;
+        }).join("")}
+      </div>
     `;
+    body.querySelectorAll("[data-edit-cat]").forEach((btn) => {
+      btn.onclick = () => {
+        const cat = state.categories.find((c) => c.id === btn.dataset.editCat);
+        if (!cat) return;
+        const m = openModal(`
+          <div class="flex-between mb-3"><strong>Edit Category</strong><button type="button" class="btn btn-ghost btn-sm" id="ec-close">Close</button></div>
+          <form id="ec-form">
+            <div class="form-group"><label class="form-label">Name</label><input class="input" name="name" value="${esc(cat.name)}" required maxlength="80" /></div>
+            <div class="form-group">
+              <label class="form-label">Parent Pillar / Category</label>
+              <select class="select" name="parent_id">
+                <option value="" ${!cat.parent_id ? "selected" : ""}>Top-Level Pillar</option>
+                ${state.categories.filter((c) => c.id !== cat.id).map((c) => `<option value="${esc(c.id)}" ${c.id === cat.parent_id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="form-group"><label class="form-label">Description</label><textarea class="textarea" name="description">${esc(cat.description || "")}</textarea></div>
+            <div class="form-group"><label class="form-label">Color</label><input class="input" type="color" name="color" value="${esc(cat.color || "#2563eb")}" /></div>
+            <label class="flex-center text-sm mb-2"><input type="checkbox" name="allow_anonymous" ${cat.allow_anonymous ? "checked" : ""} /> Allow Anonymous Reporting</label>
+            <label class="flex-center text-sm mb-3"><input type="checkbox" name="is_active" ${cat.is_active !== 0 ? "checked" : ""} /> Active</label>
+            <button class="btn btn-primary" type="submit">Save Category</button>
+          </form>
+        `);
+        m.querySelector("#ec-close").onclick = closeModal;
+        m.querySelector("#ec-form").onsubmit = async (ev) => {
+          ev.preventDefault();
+          const fd = new FormData(ev.target);
+          try {
+            await apiFetch(`/api/admin/categories/${cat.id}`, {
+              method: "PUT",
+              body: {
+                name: fd.get("name"),
+                parent_id: fd.get("parent_id") || null,
+                description: fd.get("description"),
+                color: fd.get("color"),
+                allow_anonymous: fd.get("allow_anonymous") === "on",
+                is_active: fd.get("is_active") === "on",
+              },
+            });
+            closeModal();
+            showToast("Category updated!", "success");
+            renderAdminPage(container, state);
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        };
+      };
+    });
     body.querySelector("#add-loc-form").onsubmit = async (ev) => {
       ev.preventDefault();
       const fd = new FormData(ev.target);
@@ -1978,31 +2269,51 @@ export async function renderAdminPage(container, state) {
           is_primary_coverage: fd.get("is_primary_coverage") === "on",
         },
       });
-      const locs = await apiFetch("/api/locations");
-      state.locations = locs.locations;
       showToast("Location added!", "success");
-      ev.target.reset();
+      renderAdminPage(container, state);
     };
     body.querySelector("#add-cat-form").onsubmit = async (ev) => {
       ev.preventDefault();
       const fd = new FormData(ev.target);
-      await apiFetch("/api/admin/categories", {
-        method: "POST",
-        body: {
-          name: fd.get("name"),
-          description: fd.get("description"),
-          color: fd.get("color"),
-          allow_anonymous: fd.get("allow_anonymous") === "on",
-        },
-      });
-      const cats = await apiFetch("/api/categories");
-      state.categories = cats.categories;
-      showToast("Category added!", "success");
-      ev.target.reset();
+      try {
+        await apiFetch("/api/admin/categories", {
+          method: "POST",
+          body: {
+            parent_id: fd.get("parent_id") || null,
+            name: fd.get("name"),
+            description: fd.get("description"),
+            color: fd.get("color"),
+            allow_anonymous: fd.get("allow_anonymous") === "on",
+          },
+        });
+        showToast("Category added!", "success");
+        renderAdminPage(container, state);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     };
-  } else {
+  } else if (activeTab === "backups" && isAdmin) {
+    const bkRes = await apiFetch("/api/admin/backups");
+    const bh = bkRes.health || {};
     body.innerHTML = `
+      <div class="card mb-3">
+        <div class="flex-between flex-wrap mb-2">
+          <div>
+            <h3 style="margin:0;font-size:1rem;">Database Backups (${bh.backups_count || 0})</h3>
+            <div class="text-xs text-muted">Status: <strong>${esc(bh.health || "unknown")}</strong> &middot; Last backup: ${bh.latest_backup_at ? timeAgo(bh.latest_backup_at) : "None yet"}</div>
+          </div>
+          <button class="btn btn-primary btn-sm" id="adm-create-backup-btn">+ Create Backup Now</button>
+        </div>
+        ${(bkRes.backups || []).slice(0, 8).map((b) => `
+          <div class="flex-between text-xs comment-item">
+            <span><strong>${esc(b.filename)}</strong></span>
+            <span class="text-muted">${(Number(b.size_bytes || 0) / 1024).toFixed(1)} KB &middot; ${esc(b.created_at || "")}</span>
+          </div>
+        `).join("") || `<div class="text-xs text-muted">No backups recorded yet.</div>`}
+      </div>
+
       <div class="card">
+        <h3 style="margin:0 0 0.65rem;font-size:1rem;">Recent Moderation Audit Log</h3>
         ${overview.recent_actions.length ? overview.recent_actions.map((a) => `
           <div class="comment-item">
             <div class="flex-between text-xs text-muted">
@@ -2014,5 +2325,14 @@ export async function renderAdminPage(container, state) {
         `).join("") : `<p class="text-sm text-muted">No moderation actions logged yet.</p>`}
       </div>
     `;
+    body.querySelector("#adm-create-backup-btn").onclick = async () => {
+      try {
+        const res = await apiFetch("/api/admin/backup", { method: "POST" });
+        showToast(`Backup created: ${res.filename}`, "success");
+        renderAdminPage(container, state);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
   }
 }

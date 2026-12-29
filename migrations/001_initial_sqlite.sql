@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS posts (
     longitude REAL,
     visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
     is_anonymous INTEGER NOT NULL DEFAULT 0,
-    verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified')),
+    verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
     is_breaking INTEGER NOT NULL DEFAULT 0,
     is_sensitive INTEGER NOT NULL DEFAULT 0,
     likes_count INTEGER NOT NULL DEFAULT 0,

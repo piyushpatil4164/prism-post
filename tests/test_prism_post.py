@@ -3814,6 +3814,408 @@ Promise.all([runCase(false), runCase(true)])
         self.assertIn("renderCommunitiesPage", eco_js)
         self.assertIn('renderExplorePage(container, state, { initialTab: "pulse" })', eco_js)
 
+    def test_27_stage2_task3_migration_backup_and_hierarchy(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            legacy_db = tmp_path / "legacy_pre005.db"
+            backup_dir = tmp_path / "backups"
+            migrations_dir = Path(__file__).resolve().parent.parent / "migrations"
+
+            # Build a realistic pre-005 database snapshot with legacy 004 posts CHECK & 002 story_updates CHECK
+            conn = get_connection(legacy_db)
+            try:
+                conn.executescript((migrations_dir / "001_initial_sqlite.sql").read_text(encoding="utf-8"))
+                conn.executescript((migrations_dir / "002_upgrade_sqlite.sql").read_text(encoding="utf-8"))
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = OFF;")
+                conn.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    DROP TABLE IF EXISTS posts;
+                    CREATE TABLE posts (
+                        id TEXT PRIMARY KEY,
+                        author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        caption TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        category_id TEXT NOT NULL REFERENCES categories(id),
+                        location_id TEXT NOT NULL REFERENCES locations(id),
+                        location_label TEXT NOT NULL DEFAULT '',
+                        is_approximate_location INTEGER NOT NULL DEFAULT 0,
+                        latitude REAL,
+                        longitude REAL,
+                        visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+                        is_anonymous INTEGER NOT NULL DEFAULT 0,
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+                        is_breaking INTEGER NOT NULL DEFAULT 0,
+                        is_sensitive INTEGER NOT NULL DEFAULT 0,
+                        language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+                        story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+                        likes_count INTEGER NOT NULL DEFAULT 0,
+                        comments_count INTEGER NOT NULL DEFAULT 0,
+                        shares_count INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        subcategory TEXT NOT NULL DEFAULT ''
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts(created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_location ON posts(location_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_category ON posts(category_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_author ON posts(author_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_posts_verification ON posts(verification_status);
+                    CREATE INDEX IF NOT EXISTS idx_posts_subcategory ON posts(subcategory);
+                    CREATE INDEX IF NOT EXISTS idx_posts_visibility_created ON posts(visibility, created_at DESC);
+
+                    DROP TABLE IF EXISTS story_updates;
+                    CREATE TABLE story_updates (
+                        id TEXT PRIMARY KEY,
+                        story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+                        post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+                        contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+                        headline TEXT NOT NULL,
+                        body TEXT NOT NULL DEFAULT '',
+                        media_url TEXT NOT NULL DEFAULT '',
+                        media_type TEXT NOT NULL DEFAULT '',
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+                        is_removed INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_story_updates_story ON story_updates(story_id, created_at ASC);
+                    COMMIT;
+                    """
+                )
+                conn.execute("PRAGMA foreign_keys = ON;")
+
+                # Seed pre-005 data (existing admin + 8 flat categories + user + post + media + comment + hashtag + live story + update + appeal)
+                conn.execute(
+                    "INSERT INTO users (id, username, email, password_hash, email_verified) VALUES ('user-admin-001', ?, ?, 'hash', 1)",
+                    (settings.ADMIN_USERNAME, settings.ADMIN_EMAIL),
+                )
+                conn.execute("INSERT INTO profiles (user_id, display_name) VALUES ('user-admin-001', 'Admin')")
+                conn.execute("INSERT INTO user_roles (user_id, role) VALUES ('user-admin-001', 'admin')")
+                conn.execute(
+                    "INSERT INTO users (id, username, email, password_hash, email_verified) VALUES ('u-leg-1', 'leg_reporter', 'leg@example.com', 'hash', 1)"
+                )
+                conn.execute("INSERT INTO profiles (user_id, display_name) VALUES ('u-leg-1', 'Legacy User')")
+                for cid, name, slug, anon in [
+                    ("cat-traffic", "Traffic & Transport", "traffic-transport", 1),
+                    ("cat-weather", "Weather & Natural Disasters", "weather-natural-disasters", 0),
+                    ("cat-events", "Events & Celebrations", "events-celebrations", 0),
+                    ("cat-issues", "Public Issues", "public-issues", 1),
+                    ("cat-safety", "Public Safety", "public-safety", 1),
+                    ("cat-sports", "Sports", "sports", 0),
+                    ("cat-business", "Business & Economy", "business-economy", 0),
+                    ("cat-other", "Other News", "other-news", 0),
+                ]:
+                    conn.execute(
+                        "INSERT INTO categories (id, name, slug, allow_anonymous) VALUES (?, ?, ?, ?)",
+                        (cid, name, slug, anon),
+                    )
+                conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL")
+                conn.execute("INSERT INTO locations (id, name, slug, area_type, is_primary_coverage) VALUES ('loc-mumbai', 'Mumbai', 'mumbai', 'city', 1)")
+                conn.execute(
+                    """
+                    INSERT INTO live_stories (id, title, summary, category_id, location_id, created_by)
+                    VALUES ('st-leg-1', 'Legacy Story', 'Ongoing', 'cat-traffic', 'loc-mumbai', 'u-leg-1')
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO posts (id, author_id, caption, category_id, location_id, verification_status, subcategory, story_id)
+                    VALUES ('p-leg-1', 'u-leg-1', 'Legacy pothole report', 'cat-issues', 'loc-mumbai', 'verified', 'damaged_roads', 'st-leg-1')
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO post_media (id, post_id, media_type, file_path, url, mime_type, file_size)
+                    VALUES ('pm-leg-1', 'p-leg-1', 'image', 'uploads/leg.png', '/uploads/leg.png', 'image/png', 1024)
+                    """
+                )
+                conn.execute("INSERT INTO comments (id, post_id, author_id, body) VALUES ('c-leg-1', 'p-leg-1', 'u-leg-1', 'Legacy comment')")
+                conn.execute("INSERT INTO hashtags (id, tag) VALUES ('h-leg-1', 'mumbai')")
+                conn.execute("INSERT INTO post_hashtags (post_id, hashtag_id) VALUES ('p-leg-1', 'h-leg-1')")
+                conn.execute(
+                    """
+                    INSERT INTO story_updates (id, story_id, post_id, contributor_id, headline, verification_status)
+                    VALUES ('su-leg-1', 'st-leg-1', 'p-leg-1', 'u-leg-1', 'Initial legacy update', 'verified')
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO moderation_appeals (id, user_id, target_type, target_id, reason)
+                    VALUES ('ap-leg-1', 'u-leg-1', 'post', 'p-leg-1', 'Legacy appeal entry')
+                    """
+                )
+                for ver in ("002_upgrade", "003_stage0_search_events", "004_stage0_db_indexes"):
+                    conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (ver,))
+                conn.commit()
+
+                # Pre-migration counts & backup
+                tracked_tables = ["users", "posts", "post_media", "comments", "hashtags", "post_hashtags", "live_stories", "story_updates", "moderation_appeals"]
+                before_counts = {t: conn.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"] for t in tracked_tables}
+            finally:
+                conn.close()
+
+            backup_info = create_backup(db_path=legacy_db, backups_dir=backup_dir)
+            backup_path = backup_dir / backup_info["filename"]
+            self.assertTrue(backup_path.exists())
+            verif = verify_sqlite_file(backup_path)
+            self.assertEqual(verif["integrity"], "ok")
+            self.assertEqual(verif["foreign_keys"], "ok")
+
+            # Run 005 migration on existing legacy DB (twice to verify idempotency)
+            init_db(legacy_db, seed_demo=False)
+            init_db(legacy_db, seed_demo=False)
+
+            up = get_connection(legacy_db)
+            try:
+                mig_count = up.execute(
+                    "SELECT COUNT(*) AS c FROM schema_migrations WHERE version = '005_stage2_categories_governance'"
+                ).fetchone()["c"]
+                self.assertEqual(mig_count, 1)
+
+                # Row counts & existing data preserved
+                after_counts = {t: up.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"] for t in tracked_tables}
+                self.assertEqual(after_counts, before_counts)
+                kept_post = up.execute("SELECT caption, category_id, verification_status, subcategory FROM posts WHERE id = 'p-leg-1'").fetchone()
+                self.assertEqual((kept_post["caption"], kept_post["category_id"], kept_post["verification_status"], kept_post["subcategory"]),
+                                 ("Legacy pothole report", "cat-issues", "verified", "damaged_roads"))
+
+                # FK & Index integrity
+                self.assertEqual(up.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                idx_names = {r["name"] for r in up.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()}
+                for req_idx in (
+                    "idx_posts_created_at", "idx_posts_location", "idx_posts_category",
+                    "idx_posts_author", "idx_posts_verification", "idx_posts_subcategory",
+                    "idx_posts_visibility_created", "idx_story_updates_story",
+                    "idx_categories_parent", "idx_appeals_user_status",
+                ):
+                    self.assertIn(req_idx, idx_names)
+
+                # 5 pillars + 8 preserved child categories linked accurately
+                cats = {r["id"]: dict(r) for r in up.execute("SELECT * FROM categories").fetchall()}
+                expected_parents = {
+                    "cat-sports": "cat-pillar-news",
+                    "cat-business": "cat-pillar-news",
+                    "cat-safety": "cat-pillar-incidents",
+                    "cat-weather": "cat-pillar-incidents",
+                    "cat-events": "cat-pillar-events",
+                    "cat-traffic": "cat-pillar-civic-issues",
+                    "cat-issues": "cat-pillar-civic-issues",
+                    "cat-other": "cat-pillar-general",
+                }
+                for child_id, expected_parent in expected_parents.items():
+                    self.assertEqual(cats[child_id]["parent_id"], expected_parent)
+                self.assertEqual(cats["cat-traffic"]["allow_anonymous"], 1)
+                self.assertEqual(cats["cat-issues"]["allow_anonymous"], 1)
+                self.assertEqual(cats["cat-safety"]["allow_anonymous"], 1)
+
+                # false_misleading constraint works on both posts & story_updates
+                up.execute(
+                    "INSERT INTO posts (id, author_id, caption, category_id, location_id, verification_status) VALUES ('p-fm', 'u-leg-1', 'False claim', 'cat-other', 'loc-mumbai', 'false_misleading')"
+                )
+                up.execute(
+                    "INSERT INTO story_updates (id, story_id, contributor_id, headline, verification_status) VALUES ('su-fm', 'st-leg-1', 'u-leg-1', 'False claim update', 'false_misleading')"
+                )
+                with self.assertRaises(sqlite3.IntegrityError):
+                    up.execute(
+                        "INSERT INTO posts (id, author_id, caption, category_id, location_id, verification_status) VALUES ('p-bad', 'u-leg-1', 'Bad', 'cat-other', 'loc-mumbai', 'bogus_status')"
+                    )
+                up.rollback()
+            finally:
+                up.close()
+
+            # Backup restoration test recovers exact pre-005 snapshot
+            restore_res = restore_backup(backup_path, target_db_path=legacy_db)
+            self.assertEqual(restore_res["integrity"], "ok")
+            restored = get_connection(legacy_db)
+            try:
+                self.assertIsNone(
+                    restored.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone()
+                )
+                restored_counts = {t: restored.execute(f"SELECT COUNT(*) AS c FROM {t}").fetchone()["c"] for t in tracked_tables}
+                self.assertEqual(restored_counts, before_counts)
+            finally:
+                restored.close()
+
+            # Fresh DB installation reaches equivalent schema
+            fresh_db = tmp_path / "fresh_005.db"
+            init_db(fresh_db, seed_demo=True)
+            fc = get_connection(fresh_db)
+            try:
+                self.assertIsNotNone(fc.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone())
+                self.assertEqual(fc.execute("PRAGMA foreign_key_check;").fetchall(), [])
+                posts_ddl = fc.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()["sql"]
+                story_ddl = fc.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()["sql"]
+                self.assertIn("false_misleading", posts_ddl)
+                self.assertIn("false_misleading", story_ddl)
+            finally:
+                fc.close()
+
+    def test_28_stage2_task3_governance_verification_appeals_and_roles(self):
+        # 1. Category hierarchy & recursive filtering across posts, map, search/all, and stories
+        cats_res = self.client.get("/api/categories")
+        self.assertEqual(cats_res.status_code, 200)
+        cats_by_id = {c["id"]: c for c in cats_res.json()["categories"]}
+        for pillar_id in ("cat-pillar-news", "cat-pillar-incidents", "cat-pillar-events", "cat-pillar-civic-issues", "cat-pillar-general"):
+            self.assertIn(pillar_id, cats_by_id)
+            self.assertIsNone(cats_by_id[pillar_id]["parent_id"])
+        self.assertEqual(cats_by_id["cat-traffic"]["parent_id"], "cat-pillar-civic-issues")
+        self.assertEqual(cats_by_id["cat-issues"]["parent_id"], "cat-pillar-civic-issues")
+
+        # Register reporter & peer user
+        self.client.post("/api/auth/logout")
+        self.assertEqual(
+            self.client.post(
+                "/api/auth/register",
+                json={"username": "gov_rep", "email": "gov_rep@example.com", "password": "Password!123", "display_name": "Gov Reporter"},
+            ).status_code,
+            201,
+        )
+        p_res = self.client.post(
+            "/api/posts",
+            data={
+                "caption": "Gov Pillar Water Supply Main Break",
+                "description": "Burst pipe near main intersection",
+                "category_id": "cat-issues",
+                "subcategory": "water_supply",
+                "location_id": "loc-boisar",
+            },
+        )
+        self.assertEqual(p_res.status_code, 201)
+        pid = p_res.json()["post"]["id"]
+        self.assertEqual(p_res.json()["post"]["subcategory"], "water_supply")
+
+        # PUT update_post updates subcategory cleanly and preserves anonymous validation
+        upd = self.client.put(f"/api/posts/{pid}", json={"subcategory": "drainage"})
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()["post"]["subcategory"], "drainage")
+
+        # Recursive parent-pillar filter matches child-category posts across endpoints
+        pillar_posts = self.client.get("/api/posts?category_id=cat-pillar-civic-issues").json()["posts"]
+        self.assertTrue(any(p["id"] == pid for p in pillar_posts))
+        pillar_map = self.client.get("/api/map/posts?category_id=cat-pillar-civic-issues").json()["posts"]
+        self.assertTrue(any(p["id"] == pid for p in pillar_map))
+        pillar_all = self.client.get("/api/search/all?category_id=cat-pillar-civic-issues").json()
+        self.assertTrue(any(s["id"] == "story-seed-001" for s in pillar_all["stories"]))
+        pillar_stories = self.client.get("/api/stories?category_id=cat-pillar-civic-issues").json()["stories"]
+        self.assertTrue(any(s["id"] == "story-seed-001" for s in pillar_stories))
+
+        # Submitted rejected/changes_requested event for appeal testing later
+        ev_res = self.client.post(
+            "/api/events",
+            json={
+                "title": "Gov Appealable Cleanup Drive",
+                "description": "Local community cleanup drive",
+                "category_id": "cat-events",
+                "location_id": "loc-boisar",
+                "starts_at": "2027-02-01T09:00:00Z",
+            },
+        )
+        self.assertEqual(ev_res.status_code, 201)
+        ev_id = ev_res.json()["event_id"]
+
+        # Unflagged post / invalid appeal inputs are rejected properly
+        self.assertEqual(self.client.post("/api/appeals", json={"target_type": "bogus", "target_id": pid, "reason": "Test reason here"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/appeals", json={"target_type": "post", "target_id": pid, "reason": "hi"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/appeals", json={"target_type": "post", "target_id": "missing-id", "reason": "Valid length reason"}).status_code, 404)
+        self.assertEqual(self.client.post("/api/appeals", json={"target_type": "post", "target_id": pid, "reason": "Post is still untouched"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/appeals", json={"target_type": "post", "target_id": "post-seed-001", "reason": "Not my post appeal"}).status_code, 403)
+
+        # 2. Moderator vs Admin separation & false_misleading verification
+        self.client.post("/api/auth/login", json={"identifier": "palghar_desk", "password": "PrismAdmin!2026"})
+        # Moderator cannot manage admin-only categories, backups, roles, or platform settings
+        self.assertEqual(self.client.post("/api/admin/categories", json={"name": "Mod Forbidden Cat"}).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/backups").status_code, 403)
+        self.assertEqual(self.client.post("/api/admin/backup").status_code, 403)
+        self.assertEqual(self.client.put("/api/admin/settings", json={"settings": {"ai_enabled": "0"}}).status_code, 403)
+
+        # Moderator CAN mark post false_misleading (with notes) and reject event
+        fm_res = self.client.post(
+            f"/api/admin/posts/{pid}/verify",
+            json={"verification_status": "false_misleading", "notes": "Contradicts official municipal advisory."},
+        )
+        self.assertEqual(fm_res.status_code, 200)
+        self.assertEqual(fm_res.json()["verification_status"], "false_misleading")
+        self.client.post(
+            f"/api/admin/events/{ev_id}/moderate",
+            json={"moderation_status": "rejected", "moderation_notes": "Insufficient venue proof"},
+        )
+        self.assertEqual(
+            self.client.post("/api/admin/ecosystem/story-update/su-seed-002", json={"verification_status": "false_misleading"}).status_code,
+            200,
+        )
+
+        # false_misleading appears in Search & Map filters and does NOT reward reputation
+        self.assertTrue(any(p["id"] == pid for p in self.client.get("/api/posts?verification_status=false_misleading").json()["posts"]))
+        self.assertTrue(any(p["id"] == pid for p in self.client.get("/api/map/posts?verification_status=false_misleading").json()["posts"]))
+        prof_gov = self.client.get("/api/users/gov_rep").json()["profile"]
+        self.assertEqual(prof_gov["reputation"]["score"], 0)
+
+        # 3. Admin-only category validation (missing parent, self-parenting, circular ancestry, duplicate name/slug)
+        self.client.post("/api/auth/login", json={"identifier": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD})
+        self.assertEqual(self.client.post("/api/admin/categories", json={"name": "Missing Parent Cat", "parent_id": "cat-nope"}).status_code, 400)
+        self.assertEqual(self.client.post("/api/admin/categories", json={"name": "Traffic & Transport"}).status_code, 409)
+        self.assertEqual(self.client.put("/api/admin/categories/cat-issues", json={"parent_id": "cat-issues"}).status_code, 400)
+        self.assertEqual(self.client.put("/api/admin/categories/cat-pillar-civic-issues", json={"parent_id": "cat-issues"}).status_code, 400)
+        self.assertEqual(self.client.get("/api/admin/backups").status_code, 200)
+
+        # AI suggest still maps cleanly to existing cat-* IDs
+        ai_sug = self.client.post("/api/ai/suggest-category", json={"caption": "Huge traffic jam near NH48 highway", "description": "Commuter delay"})
+        self.assertEqual(ai_sug.status_code, 200)
+        self.assertEqual(ai_sug.json()["suggested_category_id"], "cat-traffic")
+
+        # 4. User Appeals flow: submit -> duplicate blocked -> moderator decides with notes -> notification sent
+        self.client.post("/api/auth/login", json={"identifier": "gov_rep", "password": "Password!123"})
+        ap_list_before = self.client.get("/api/appeals").json()
+        self.assertTrue(any(t["target_id"] == pid for t in ap_list_before["eligible_targets"]))
+        self.assertTrue(any(t["target_id"] == ev_id for t in ap_list_before["eligible_targets"]))
+
+        ap_create = self.client.post(
+            "/api/appeals",
+            json={"target_type": "post", "target_id": pid, "reason": "Attaching updated municipal notice clarifying location."},
+        )
+        self.assertEqual(ap_create.status_code, 201)
+        aid = ap_create.json()["appeal_id"]
+
+        # Duplicate pending appeal blocked with 409
+        self.assertEqual(
+            self.client.post("/api/appeals", json={"target_type": "post", "target_id": pid, "reason": "Duplicate submission"}).status_code,
+            409,
+        )
+        # Non-moderator cannot decide appeal
+        self.assertEqual(
+            self.client.post(f"/api/admin/ecosystem/appeal/{aid}", json={"status": "approved", "reviewer_notes": "Unauthorized"}).status_code,
+            403,
+        )
+
+        # Moderator approves appeal with notes -> user notified
+        self.client.post("/api/auth/login", json={"identifier": "palghar_desk", "password": "PrismAdmin!2026"})
+        dec = self.client.post(
+            f"/api/admin/ecosystem/appeal/{aid}",
+            json={"status": "approved", "reviewer_notes": "Appeal accepted; re-evaluating updated evidence."},
+        )
+        self.assertEqual(dec.status_code, 200)
+
+        self.client.post("/api/auth/login", json={"identifier": "gov_rep", "password": "Password!123"})
+        ap_list_after = self.client.get("/api/appeals").json()
+        ap_row = next(a for a in ap_list_after["appeals"] if a["id"] == aid)
+        self.assertEqual(ap_row["status"], "approved")
+        self.assertEqual(ap_row["reviewer_notes"], "Appeal accepted; re-evaluating updated evidence.")
+        notifs = self.client.get("/api/notifications").json()["notifications"]
+        self.assertTrue(any("Appeal Approved" in n["title"] and "re-evaluating" in n["body"] for n in notifs))
+
+        # 5. Frontend contract checks (verification labels, lazy loading, mod/admin separation, appeals tab)
+        root = Path(__file__).resolve().parent.parent
+        comp_js = (root / "static" / "js" / "components.js").read_text(encoding="utf-8")
+        pages_js = (root / "static" / "js" / "pages.js").read_text(encoding="utf-8")
+        self.assertIn("Pending Verification", comp_js)
+        self.assertIn("False / Misleading", comp_js)
+        self.assertIn("My Appeals &amp; Disputes", pages_js)
+        self.assertIn("Moderator Queue", pages_js)
+        self.assertIn("Admin Console", pages_js)
+        self.assertNotIn('apiFetch("/api/admin/backups"),', pages_js)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

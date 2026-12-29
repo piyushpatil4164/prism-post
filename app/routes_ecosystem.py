@@ -62,8 +62,9 @@ async def list_or_create_stories(request: Request):
                 where.append("(ls.location_id = ? OR l.parent_id = ?)")
                 params.extend([loc_id, loc_id])
             if cat_id:
-                where.append("ls.category_id = ?")
-                params.append(cat_id)
+                cat_ids = expand_category_ids(conn, cat_id)
+                where.append(f"ls.category_id IN ({','.join('?' for _ in cat_ids)})")
+                params.extend(cat_ids)
             if status in {"developing", "monitoring", "resolved", "archived"}:
                 where.append("ls.status = ?")
                 params.append(status)
@@ -1828,7 +1829,7 @@ async def ai_suggest_category_route(request: Request):
     description = str(body.get("description", "")).strip()[:4000]
 
     def _load(conn):
-        cats = rows_to_dicts(conn.execute("SELECT id, name FROM categories WHERE is_active = 1").fetchall())
+        cats = rows_to_dicts(conn.execute("SELECT id, name, parent_id FROM categories WHERE is_active = 1").fetchall())
         return cats, is_ai_enabled(conn)
 
     cats, ai_ok = await run_db_async(_load)
@@ -2019,26 +2020,220 @@ async def translate_route(request: Request):
 
 # ---------------- MODERATION APPEALS ---------------- #
 
+SUPPORTED_APPEAL_TARGETS = {"post", "event", "civic_issue", "story", "account", "user"}
+
+
+def _validate_and_describe_appeal_target(conn, user: dict[str, Any], target_type: str, target_id: str) -> str:
+    if target_type == "post":
+        row = conn.execute(
+            "SELECT id, author_id, caption, visibility, verification_status FROM posts WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Target post not found.")
+        if row["author_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="You can only submit appeals for your own posts.")
+        if row["visibility"] != "removed" and row["verification_status"] not in {"under_review", "disputed", "false_misleading"}:
+            raise HTTPException(status_code=400, detail="Only removed or flagged posts are eligible for an appeal.")
+        return row["caption"]
+
+    if target_type == "event":
+        row = conn.execute(
+            "SELECT id, organizer_id, title, moderation_status FROM events WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Target event not found.")
+        if row["organizer_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="You can only submit appeals for your own events.")
+        if row["moderation_status"] not in {"changes_requested", "rejected", "removed"}:
+            raise HTTPException(status_code=400, detail="Only rejected, removed, or changes-requested events can be appealed.")
+        return row["title"]
+
+    if target_type == "civic_issue":
+        row = conn.execute(
+            "SELECT id, reporter_id, title, is_removed FROM civic_issues WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Target civic issue not found.")
+        if row["reporter_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="You can only submit appeals for civic issues you reported.")
+        if not row["is_removed"]:
+            raise HTTPException(status_code=400, detail="Only removed civic issues are eligible for an appeal.")
+        return row["title"]
+
+    if target_type == "story":
+        row = conn.execute(
+            "SELECT id, created_by, title, is_removed FROM live_stories WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Target live story not found.")
+        if row["created_by"] != user["id"]:
+            raise HTTPException(status_code=403, detail="You can only submit appeals for live stories you created.")
+        if not row["is_removed"]:
+            raise HTTPException(status_code=400, detail="Only removed live stories are eligible for an appeal.")
+        return row["title"]
+
+    # account / user appeal
+    if target_id != user["id"]:
+        raise HTTPException(status_code=403, detail="You can only submit account appeals for your own account.")
+    if not (user.get("is_suspended") or user.get("is_banned")):
+        raise HTTPException(status_code=400, detail="Your account has no active suspension or restriction to appeal.")
+    return f"Account @{user['username']}"
+
+
 async def appeals_route(request: Request):
-    with db_session() as conn:
-        user = require_user(conn, request)
-        if request.method == "GET":
-            rows = rows_to_dicts(
-                conn.execute("SELECT * FROM moderation_appeals WHERE user_id = ? ORDER BY created_at DESC", (user["id"],)).fetchall()
-            )
-            return JSONResponse({"appeals": rows})
+    if request.method == "GET":
+        def _list(conn):
+            user = require_user(conn, request)
+            appeal_rows = conn.execute(
+                """
+                SELECT a.*, rev.username AS reviewer_username
+                FROM moderation_appeals a
+                LEFT JOIN users rev ON rev.id = a.reviewed_by
+                WHERE a.user_id = ?
+                ORDER BY a.created_at DESC
+                """,
+                (user["id"],),
+            ).fetchall()
+            appeals = []
+            pending_pairs: set[tuple[str, str]] = set()
+            for r in appeal_rows:
+                d = dict(r)
+                if d["status"] == "pending":
+                    pending_pairs.add((d["target_type"], d["target_id"]))
+                label = d["target_id"]
+                if d["target_type"] == "post":
+                    pr = conn.execute("SELECT caption FROM posts WHERE id = ?", (d["target_id"],)).fetchone()
+                    if pr:
+                        label = pr["caption"]
+                elif d["target_type"] == "event":
+                    er = conn.execute("SELECT title FROM events WHERE id = ?", (d["target_id"],)).fetchone()
+                    if er:
+                        label = er["title"]
+                elif d["target_type"] == "civic_issue":
+                    cr = conn.execute("SELECT title FROM civic_issues WHERE id = ?", (d["target_id"],)).fetchone()
+                    if cr:
+                        label = cr["title"]
+                elif d["target_type"] == "story":
+                    sr = conn.execute("SELECT title FROM live_stories WHERE id = ?", (d["target_id"],)).fetchone()
+                    if sr:
+                        label = sr["title"]
+                d["target_label"] = label
+                appeals.append(d)
+
+            eligible: list[dict[str, str]] = []
+            for pr in conn.execute(
+                """
+                SELECT id, caption, visibility, verification_status
+                FROM posts
+                WHERE author_id = ?
+                  AND (visibility = 'removed' OR verification_status IN ('under_review', 'disputed', 'false_misleading'))
+                ORDER BY updated_at DESC LIMIT 30
+                """,
+                (user["id"],),
+            ).fetchall():
+                if ("post", pr["id"]) not in pending_pairs:
+                    st_label = "Removed" if pr["visibility"] == "removed" else pr["verification_status"].replace("_", " ").title()
+                    eligible.append({
+                        "target_type": "post",
+                        "target_id": pr["id"],
+                        "label": pr["caption"],
+                        "status_label": st_label,
+                    })
+            for er in conn.execute(
+                """
+                SELECT id, title, moderation_status
+                FROM events
+                WHERE organizer_id = ?
+                  AND moderation_status IN ('changes_requested', 'rejected', 'removed')
+                ORDER BY updated_at DESC LIMIT 20
+                """,
+                (user["id"],),
+            ).fetchall():
+                if ("event", er["id"]) not in pending_pairs:
+                    eligible.append({
+                        "target_type": "event",
+                        "target_id": er["id"],
+                        "label": er["title"],
+                        "status_label": er["moderation_status"].replace("_", " ").title(),
+                    })
+            for cr in conn.execute(
+                "SELECT id, title FROM civic_issues WHERE reporter_id = ? AND is_removed = 1 ORDER BY updated_at DESC LIMIT 10",
+                (user["id"],),
+            ).fetchall():
+                if ("civic_issue", cr["id"]) not in pending_pairs:
+                    eligible.append({
+                        "target_type": "civic_issue",
+                        "target_id": cr["id"],
+                        "label": cr["title"],
+                        "status_label": "Removed",
+                    })
+            for sr in conn.execute(
+                "SELECT id, title FROM live_stories WHERE created_by = ? AND is_removed = 1 ORDER BY updated_at DESC LIMIT 10",
+                (user["id"],),
+            ).fetchall():
+                if ("story", sr["id"]) not in pending_pairs:
+                    eligible.append({
+                        "target_type": "story",
+                        "target_id": sr["id"],
+                        "label": sr["title"],
+                        "status_label": "Removed",
+                    })
+
+            return {"appeals": appeals, "eligible_targets": eligible}
+
+        return JSONResponse(await run_db_async(_list))
+
+    await run_db_async(lambda conn: require_user(conn, request))
+    try:
         body = await request.json()
-        target_type = str(body.get("target_type", "post")).strip()
-        target_id = str(body.get("target_id", "")).strip()
-        reason = str(body.get("reason", "")).strip()
-        if not target_id or not reason:
-            raise HTTPException(status_code=400, detail="Target ID and appeal reason are required.")
-        aid = new_id()
-        conn.execute(
-            "INSERT INTO moderation_appeals (id, user_id, target_type, target_id, reason) VALUES (?, ?, ?, ?, ?)",
-            (aid, user["id"], target_type, target_id, reason[:1500]),
+    except Exception:
+        raise HTTPException(status_code=400, detail="Valid JSON payload is required.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Appeal payload must be a JSON object.")
+
+    target_type = str(body.get("target_type", "post")).strip().lower()
+    target_id = str(body.get("target_id", "")).strip()
+    reason = str(body.get("reason", "")).strip()
+
+    if target_type not in SUPPORTED_APPEAL_TARGETS:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported target_type. Allowed values: post, event, civic_issue, story, account.",
         )
-        return JSONResponse({"appeal_id": aid, "status": "pending"}, status_code=201)
+    if not target_id or len(target_id) > 120:
+        raise HTTPException(status_code=400, detail="Valid target_id is required.")
+    if len(reason) < 5 or len(reason) > 1500:
+        raise HTTPException(status_code=400, detail="Appeal reason must be between 5 and 1500 characters.")
+
+    def _create(conn):
+        user = require_user(conn, request)
+        target_label = _validate_and_describe_appeal_target(conn, user, target_type, target_id)
+        dup = conn.execute(
+            """
+            SELECT id FROM moderation_appeals
+            WHERE user_id = ? AND target_type = ? AND target_id = ? AND status = 'pending'
+            """,
+            (user["id"], target_type, target_id),
+        ).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail="You already have a pending appeal for this item.")
+
+        aid = new_id()
+        now = utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO moderation_appeals (id, user_id, target_type, target_id, reason, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (aid, user["id"], target_type, target_id, reason, now, now),
+        )
+        return {"appeal_id": aid, "status": "pending", "target_type": target_type, "target_id": target_id, "target_label": target_label}
+
+    return JSONResponse(await run_db_async(_create), status_code=201)
 
 
 ecosystem_routes = [

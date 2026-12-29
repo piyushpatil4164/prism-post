@@ -116,9 +116,11 @@ async def list_categories(request: Request):
         rows = conn.execute(
             """
             SELECT c.*,
+                   cp.name AS parent_name,
                    (SELECT COUNT(*) FROM posts p WHERE p.category_id = c.id AND p.visibility = 'public') AS posts_count,
                    EXISTS(SELECT 1 FROM category_follows cf WHERE cf.user_id = ? AND cf.category_id = c.id) AS is_following
             FROM categories c
+            LEFT JOIN categories cp ON cp.id = c.parent_id
             WHERE c.is_active = 1
             ORDER BY c.display_order ASC, c.name ASC
             """,
@@ -703,22 +705,29 @@ async def update_post(request: Request):
         description = str(body.get("description", existing["description"])).strip()
         if not caption or len(caption) > 280:
             raise HTTPException(status_code=400, detail="Caption must be 1-280 characters.")
-        category_id = body.get("category_id", existing["category_id"])
-        location_id = body.get("location_id", existing["location_id"])
+        category_id = str(body.get("category_id", existing["category_id"])).strip()
+        subcategory = str(body.get("subcategory", existing["subcategory"] or "")).strip()[:80]
+        location_id = str(body.get("location_id", existing["location_id"])).strip()
         location_label = str(body.get("location_label", existing["location_label"])).strip()[:120]
 
-        if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (category_id,)).fetchone():
+        cat = conn.execute("SELECT * FROM categories WHERE id = ? AND is_active = 1", (category_id,)).fetchone()
+        if not cat:
             raise HTTPException(status_code=400, detail="Invalid category.")
-        if not conn.execute("SELECT 1 FROM locations WHERE id = ?", (location_id,)).fetchone():
+        if existing["is_anonymous"] and not cat["allow_anonymous"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Anonymous reporting is not permitted for the '{cat['name']}' category.",
+            )
+        if not conn.execute("SELECT 1 FROM locations WHERE id = ? AND is_active = 1", (location_id,)).fetchone():
             raise HTTPException(status_code=400, detail="Invalid location.")
 
         conn.execute(
             """
             UPDATE posts
-            SET caption = ?, description = ?, category_id = ?, location_id = ?, location_label = ?, updated_at = ?
+            SET caption = ?, description = ?, category_id = ?, subcategory = ?, location_id = ?, location_label = ?, updated_at = ?
             WHERE id = ?
             """,
-            (caption, description, category_id, location_id, location_label, utc_now_iso(), post_id),
+            (caption, description, category_id, subcategory, location_id, location_label, utc_now_iso(), post_id),
         )
         conn.execute("DELETE FROM translations WHERE source_type = 'post' AND source_id = ?", (post_id,))
 

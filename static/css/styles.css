@@ -484,6 +484,8 @@ img, video { max-width: 100%; display: block; }
 .badge-under_review { background: var(--status-review-bg); color: var(--status-review-fg); }
 .badge-community_submitted { background: var(--status-community-bg); color: var(--status-community-fg); }
 .badge-disputed { background: var(--danger-bg); color: var(--danger); }
+.badge-false_misleading { background: rgba(185, 28, 28, 0.16); color: #b91c1c; }
+[data-theme="dark"] .badge-false_misleading { background: rgba(248, 113, 113, 0.22); color: #fca5a5; }
 .badge-corrected { background: rgba(13, 148, 136, 0.16); color: var(--brand-teal); }
 .badge-breaking { background: #dc2626; color: #ffffff; }
 .badge-anon { background: #334155; color: #f8fafc; }
