@@ -41,21 +41,28 @@
           <span class="nav-badge hidden" id="mobile-msg-badge">0</span>
         </button>
         <button id="mobile-theme-btn" class="icon-btn" title="Toggle theme" aria-label="Toggle theme"></button>
+        <button id="mobile-menu-btn" class="icon-btn" title="Profile & Shortcuts" aria-label="Open profile and shortcuts" aria-expanded="false" aria-controls="mobile-shortcuts-drawer">
+          <span data-icon="menu"></span>
+        </button>
       </div>
     </header>
 
-    <!-- Mobile Quick Ecosystem Strip -->
-    <div class="mobile-quick-strip" aria-label="Ecosystem sections">
-      <a href="#pulse" class="strip-pill" data-nav="pulse">Prism Pulse</a>
-      <a href="#map" class="strip-pill" data-nav="map">Prism Map</a>
-      <a href="#stories" class="strip-pill" data-nav="stories">Live Stories</a>
-      <a href="#civic" class="strip-pill" data-nav="civic">Civic Watch</a>
-      <a href="#groups" class="strip-pill" data-nav="groups">Groups</a>
-      <a href="#events" class="strip-pill" data-nav="events">Events &amp; Polls</a>
-      <a href="#locations" class="strip-pill" data-nav="locations">My Locations</a>
-      <a href="#categories" class="strip-pill" data-nav="categories">Categories</a>
-      <a href="#admin" class="strip-pill hidden" id="mobile-admin-link" data-nav="admin">Admin</a>
-    </div>
+    <!-- Mobile Profile & Shortcuts Drawer -->
+    <nav id="mobile-shortcuts-drawer" class="mobile-shortcuts-drawer hidden" aria-label="Profile and shortcuts">
+      <div id="mobile-drawer-auth" class="mobile-drawer-auth"></div>
+      <div class="mobile-drawer-grid">
+        <a href="#profile" class="drawer-pill" data-nav="profile"><span class="nav-icon" data-icon="user"></span><span>Profile</span></a>
+        <a href="#stories" class="drawer-pill" data-nav="stories"><span class="nav-icon" data-icon="radio"></span><span>Live Stories</span></a>
+        <a href="#nearby" class="drawer-pill" data-nav="nearby"><span class="nav-icon" data-icon="map-pin"></span><span>Nearby</span></a>
+        <a href="#locations" class="drawer-pill" data-nav="locations"><span class="nav-icon" data-icon="bookmark"></span><span>My Locations</span></a>
+        <a href="#categories" class="drawer-pill" data-nav="categories"><span class="nav-icon" data-icon="grid"></span><span>Categories</span></a>
+        <a href="#pulse" class="drawer-pill" data-shortcut="pulse"><span class="nav-icon" data-icon="activity"></span><span>Live Pulse</span></a>
+        <a href="#search" class="drawer-pill" data-nav="search"><span class="nav-icon" data-icon="search"></span><span>Search</span></a>
+        <a href="#notifications" class="drawer-pill" data-nav="notifications"><span class="nav-icon" data-icon="bell"></span><span>Notifications</span></a>
+        <a href="#messages" class="drawer-pill" data-nav="messages"><span class="nav-icon" data-icon="message"></span><span>Messages</span></a>
+        <a href="#admin" class="drawer-pill hidden" id="mobile-admin-link" data-nav="admin"><span class="nav-icon" data-icon="shield"></span><span>Admin</span></a>
+      </div>
+    </nav>
 
     <div class="app-shell">
       <!-- Desktop Left Navigation Sidebar -->
@@ -73,54 +80,51 @@
             <a href="#home" class="nav-item" data-nav="home">
               <span class="nav-icon" data-icon="home"></span><span>Home</span>
             </a>
-            <a href="#pulse" class="nav-item" data-nav="pulse">
-              <span class="nav-icon" data-icon="activity"></span><span>Prism Pulse</span>
+            <a href="#explore" class="nav-item" data-nav="explore">
+              <span class="nav-icon" data-icon="compass"></span><span>Explore</span>
             </a>
             <a href="#map" class="nav-item" data-nav="map">
               <span class="nav-icon" data-icon="map"></span><span>Prism Map</span>
             </a>
-            <a href="#stories" class="nav-item" data-nav="stories">
-              <span class="nav-icon" data-icon="radio"></span><span>Live Stories</span>
-            </a>
-            <a href="#explore" class="nav-item" data-nav="explore">
-              <span class="nav-icon" data-icon="compass"></span><span>Explore</span>
-            </a>
-            <a href="#nearby" class="nav-item" data-nav="nearby">
-              <span class="nav-icon" data-icon="map-pin"></span><span>Nearby</span>
-            </a>
-            <a href="#locations" class="nav-item" data-nav="locations">
-              <span class="nav-icon" data-icon="bookmark"></span><span>My Locations</span>
-            </a>
-            <a href="#civic" class="nav-item" data-nav="civic">
-              <span class="nav-icon" data-icon="wrench"></span><span>Civic Watch</span>
-            </a>
-            <a href="#groups" class="nav-item" data-nav="groups">
-              <span class="nav-icon" data-icon="users"></span><span>Groups</span>
-            </a>
-            <a href="#events" class="nav-item" data-nav="events">
-              <span class="nav-icon" data-icon="calendar"></span><span>Events &amp; Polls</span>
-            </a>
-            <a href="#categories" class="nav-item" data-nav="categories">
-              <span class="nav-icon" data-icon="grid"></span><span>Categories</span>
-            </a>
-            <a href="#search" class="nav-item" data-nav="search">
-              <span class="nav-icon" data-icon="search"></span><span>Search</span>
-            </a>
-            <a href="#notifications" class="nav-item badge-anchor" data-nav="notifications">
-              <span class="nav-icon" data-icon="bell"></span><span>Notifications</span>
-              <span class="nav-badge hidden" id="side-notif-badge">0</span>
-            </a>
-            <a href="#messages" class="nav-item badge-anchor" data-nav="messages">
-              <span class="nav-icon" data-icon="message"></span><span>Messages</span>
-              <span class="nav-badge hidden" id="side-msg-badge">0</span>
+            <a href="#communities" class="nav-item" data-nav="communities">
+              <span class="nav-icon" data-icon="users"></span><span>Communities</span>
             </a>
             <a href="#profile" class="nav-item" data-nav="profile">
               <span class="nav-icon" data-icon="user"></span><span>Profile</span>
             </a>
-            <a href="#admin" class="nav-item hidden" id="side-admin-link" data-nav="admin">
-              <span class="nav-icon" data-icon="shield"></span><span>Moderation &amp; Admin</span>
-            </a>
           </nav>
+
+          <div class="sidebar-shortcuts" aria-label="Shortcuts">
+            <div class="shortcuts-heading">Shortcuts</div>
+            <div class="shortcuts-grid">
+              <a href="#stories" class="shortcut-item" data-nav="stories">
+                <span class="nav-icon" data-icon="radio"></span><span>Live Stories</span>
+              </a>
+              <a href="#search" class="shortcut-item" data-nav="search">
+                <span class="nav-icon" data-icon="search"></span><span>Search</span>
+              </a>
+              <a href="#notifications" class="shortcut-item badge-anchor" data-nav="notifications">
+                <span class="nav-icon" data-icon="bell"></span><span>Alerts</span>
+                <span class="nav-badge hidden" id="side-notif-badge">0</span>
+              </a>
+              <a href="#messages" class="shortcut-item badge-anchor" data-nav="messages">
+                <span class="nav-icon" data-icon="message"></span><span>Messages</span>
+                <span class="nav-badge hidden" id="side-msg-badge">0</span>
+              </a>
+              <a href="#locations" class="shortcut-item" data-nav="locations">
+                <span class="nav-icon" data-icon="bookmark"></span><span>My Areas</span>
+              </a>
+              <a href="#nearby" class="shortcut-item" data-nav="nearby">
+                <span class="nav-icon" data-icon="map-pin"></span><span>Nearby</span>
+              </a>
+              <a href="#categories" class="shortcut-item" data-nav="categories">
+                <span class="nav-icon" data-icon="grid"></span><span>Topics</span>
+              </a>
+              <a href="#admin" class="shortcut-item shortcut-item-wide hidden" id="side-admin-link" data-nav="admin">
+                <span class="nav-icon" data-icon="shield"></span><span>Moderation &amp; Admin</span>
+              </a>
+            </div>
+          </div>
 
           <button class="btn btn-primary btn-create-cta" id="sidebar-create-btn">
             <span data-icon="plus"></span>
@@ -183,10 +187,10 @@
     <!-- Mobile Bottom Navigation -->
     <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile navigation">
       <a href="#home" class="mnav-item" data-nav="home"><span data-icon="home"></span><small>Home</small></a>
-      <a href="#map" class="mnav-item" data-nav="map"><span data-icon="map"></span><small>Map</small></a>
+      <a href="#explore" class="mnav-item" data-nav="explore"><span data-icon="compass"></span><small>Explore</small></a>
       <button class="mnav-create" id="mobile-create-btn" aria-label="Create Post"><span data-icon="plus"></span></button>
-      <a href="#pulse" class="mnav-item" data-nav="pulse"><span data-icon="activity"></span><small>Pulse</small></a>
-      <a href="#profile" class="mnav-item" data-nav="profile"><span data-icon="user"></span><small>Profile</small></a>
+      <a href="#map" class="mnav-item" data-nav="map"><span data-icon="map"></span><small>Map</small></a>
+      <a href="#communities" class="mnav-item" data-nav="communities"><span data-icon="users"></span><small>Communities</small></a>
     </nav>
   </div>
 

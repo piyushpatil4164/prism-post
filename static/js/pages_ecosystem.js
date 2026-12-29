@@ -10,7 +10,7 @@ import {
   showToast,
   verificationBadgeHtml,
 } from "./components.js";
-import { bindPostInteractions } from "./pages.js";
+import { bindPostInteractions, renderExplorePage } from "./pages.js";
 
 /* ---------------- 1. PRISM MAP ---------------- */
 
@@ -710,97 +710,10 @@ export async function renderLiveStoriesPage(container, state, storyIdParam = nul
   }
 }
 
-/* ---------------- 4. PRISM PULSE ---------------- */
+/* ---------------- 4. PRISM PULSE (CONSOLIDATED IN EXPLORE) ---------------- */
 
 export async function renderPrismPulsePage(container, state) {
-  container.innerHTML = `<div class="card text-sm text-muted">Loading Prism Pulse live community dashboard...</div>`;
-  const data = await apiFetch(`/api/pulse?location_id=${encodeURIComponent(state.selectedLocationId)}`);
-
-  const pulseCol = (title, items) => `
-    <div class="card">
-      <h3 style="margin:0 0 0.65rem;font-size:1rem;">${esc(title)}</h3>
-      ${items.length ? items.map((p) => `
-        <div class="rail-trend-item" data-pulse-post="${esc(p.id)}">
-          <div class="flex-between gap-2">
-            <span class="text-xs text-muted">${esc(p.location.label)} &middot; ${timeAgo(p.created_at)}</span>
-            ${verificationBadgeHtml(p.verification_status)}
-          </div>
-          <strong class="text-sm">${esc(p.caption)}</strong>
-        </div>
-      `).join("") : `<p class="text-xs text-muted">No reports in this pulse yet.</p>`}
-    </div>
-  `;
-
-  container.innerHTML = `
-    <div class="hero-banner">
-      <div>
-        <h1>Prism Pulse — Live Community Dashboard</h1>
-        <p>Real-time local &amp; global citizen activity. Verification status is always displayed transparently.</p>
-      </div>
-      <a href="#map" class="btn" style="background:#fff;color:#0f172a;font-weight:700;">Open Prism Map</a>
-    </div>
-
-    <div class="grid-2 mb-3">
-      ${pulseCol("Mumbai Pulse", data.mumbai_pulse)}
-      ${pulseCol("Palghar District Pulse", data.palghar_pulse)}
-      ${pulseCol("Nearby Pulse", data.nearby_pulse)}
-      ${pulseCol("Global Pulse", data.global_pulse)}
-    </div>
-
-    <div class="grid-2 mb-3">
-      <div class="card">
-        <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Developing Live Stories</h3><a href="#stories" class="text-xs" style="color:var(--brand-blue)">View all</a></div>
-        ${data.developing_stories.map((s) => `
-          <div class="rail-trend-item" data-hash-nav="#stories/${esc(s.id)}">
-            <strong class="text-sm">${esc(s.title)}</strong>
-            <span class="text-xs text-muted">${esc(s.location_name)} &middot; ${s.updates_count} updates &middot; ${timeAgo(s.updated_at)}</span>
-          </div>
-        `).join("") || `<span class="text-xs text-muted">None yet.</span>`}
-      </div>
-
-      <div class="card">
-        <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Important Civic Issues</h3><a href="#civic" class="text-xs" style="color:var(--brand-blue)">Open Civic Watch</a></div>
-        ${data.civic_issues.map((ci) => `
-          <div class="rail-trend-item" data-hash-nav="#civic/${esc(ci.id)}">
-            <strong class="text-sm">${esc(ci.title)}</strong>
-            <span class="text-xs text-muted">${esc(ci.location_name)} &middot; ${esc(ci.status.replace("_", " "))} &middot; ${ci.support_count} supporters</span>
-          </div>
-        `).join("") || `<span class="text-xs text-muted">None open.</span>`}
-      </div>
-    </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <div class="flex-between mb-2"><h3 style="margin:0;font-size:1rem;">Upcoming Events</h3><a href="#events" class="text-xs" style="color:var(--brand-blue)">Calendar</a></div>
-        ${data.upcoming_events.map((e) => `
-          <div class="rail-trend-item" data-hash-nav="#events">
-            <strong class="text-sm">${esc(e.title)}</strong>
-            <span class="text-xs text-muted">${esc(e.location_name)} &middot; ${new Date(e.starts_at).toLocaleString()}</span>
-          </div>
-        `).join("") || `<span class="text-xs text-muted">No upcoming events.</span>`}
-      </div>
-
-      <div class="card">
-        <h3 style="margin:0 0 0.65rem;font-size:1rem;">Trending Topics &amp; Locations</h3>
-        <div class="chip-cloud mb-2">
-          ${data.trending_topics.map((t) => `<span class="chip" data-pulse-tag="${esc(t.tag)}">#${esc(t.tag)} (${t.posts_count})</span>`).join("")}
-        </div>
-        <div class="chip-cloud">
-          ${data.trending_locations.map((l) => `<span class="chip" data-pulse-loc="${esc(l.id)}">${esc(l.name)} (${l.posts_count})</span>`).join("")}
-        </div>
-      </div>
-    </div>
-  `;
-
-  container.querySelectorAll("[data-pulse-post]").forEach((el) => {
-    el.onclick = () => openCommentsModal(el.dataset.pulsePost, state, () => renderPrismPulsePage(container, state));
-  });
-  container.querySelectorAll("[data-pulse-tag]").forEach((el) => {
-    el.onclick = () => { state.searchFilters.hashtag = el.dataset.pulseTag; window.location.hash = "#search"; };
-  });
-  container.querySelectorAll("[data-pulse-loc]").forEach((el) => {
-    el.onclick = () => { state.selectedLocationId = el.dataset.pulseLoc; window.location.hash = "#nearby"; };
-  });
+  return renderExplorePage(container, state, { initialTab: "pulse" });
 }
 
 /* ---------------- 5. CIVIC WATCH ---------------- */
@@ -1437,5 +1350,60 @@ export async function renderEventsAndPollsPage(container, state) {
         };
       };
     }
+  }
+}
+
+/* ---------------- 8. COMMUNITIES HUB ---------------- */
+
+export async function renderCommunitiesPage(container, state, sectionParam = null, itemIdParam = null) {
+  let activeSection = sectionParam;
+  if (activeSection === "polls") {
+    state.epTab = "polls";
+    activeSection = "events";
+  } else if (activeSection === "events") {
+    if (!state.epTab) state.epTab = "events";
+  } else if (!["groups", "civic", "events"].includes(activeSection)) {
+    activeSection = state.communitiesTab || "groups";
+  }
+  state.communitiesTab = activeSection;
+
+  container.innerHTML = `
+    <div class="card mb-3 communities-hub-bar">
+      <div class="flex-between flex-wrap mb-2">
+        <div>
+          <h2 style="margin:0;font-size:1.2rem;">Communities</h2>
+          <p class="text-xs text-muted" style="margin:0.15rem 0 0;">Local neighborhood groups, Civic Watch issue tracker, community events &amp; polls.</p>
+        </div>
+      </div>
+      <div class="tab-bar mb-0" id="communities-tabs">
+        <button class="tab-btn ${activeSection === "groups" ? "active" : ""}" data-comm-tab="groups">Groups</button>
+        <button class="tab-btn ${activeSection === "civic" ? "active" : ""}" data-comm-tab="civic">Civic Watch</button>
+        <button class="tab-btn ${activeSection === "events" ? "active" : ""}" data-comm-tab="events">Events &amp; Polls</button>
+      </div>
+    </div>
+    <div id="communities-subview"><div class="card text-sm text-muted">Loading community section...</div></div>
+  `;
+
+  container.querySelectorAll("[data-comm-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      const targetTab = btn.dataset.commTab;
+      if (targetTab === "groups") {
+        window.location.hash = "#groups";
+      } else if (targetTab === "civic") {
+        window.location.hash = "#civic";
+      } else {
+        state.epTab = "events";
+        window.location.hash = "#events";
+      }
+    };
+  });
+
+  const subview = container.querySelector("#communities-subview");
+  if (activeSection === "civic") {
+    await renderCivicWatchPage(subview, state, itemIdParam || null);
+  } else if (activeSection === "events") {
+    await renderEventsAndPollsPage(subview, state);
+  } else {
+    await renderGroupsPage(subview, state, itemIdParam || null);
   }
 }
