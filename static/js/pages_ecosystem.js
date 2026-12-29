@@ -617,26 +617,64 @@ export async function renderLiveStoriesPage(container, state, storyIdParam = nul
         showToast(err.message, "error");
       }
     };
-    container.querySelector("#st-ai-ask-btn").onclick = async () => {
-      const q = prompt("Ask a question about this developing story (max 500 characters, answered strictly from submitted updates):");
-      if (!q || !q.trim()) return;
-      if (q.trim().length > 500) {
-        showToast("Question must be at most 500 characters.", "error");
-        return;
-      }
-      aiBox.classList.remove("hidden");
-      aiBox.innerHTML = `<span class="text-xs text-muted">Analyzing story updates...</span>`;
-      try {
-        const aRes = await apiFetch(`/api/stories/${st.id}/ai-ask`, { method: "POST", body: { question: q.trim() } });
-        aiBox.innerHTML = `
-          <strong class="text-sm">AI Context Assistant (${esc(aRes.provider)})</strong>
-          <p class="text-sm mt-1">${esc(aRes.answer)}</p>
-          <div class="text-xs text-muted">Grounded in ${aRes.citations.length} submitted story update(s).</div>
-        `;
-      } catch (err) {
-        aiBox.innerHTML = `<span class="text-xs text-muted">${esc(err.message)}</span>`;
-        showToast(err.message, "error");
-      }
+    container.querySelector("#st-ai-ask-btn").onclick = () => {
+      const m = openModal(`
+        <div class="flex-between mb-3">
+          <h3 id="st-ask-modal-title" style="margin:0;">Ask AI Context Assistant</h3>
+          <button type="button" class="btn btn-ghost btn-sm" id="st-ask-close" aria-label="Close assistant dialog">Close</button>
+        </div>
+        <p class="text-xs text-muted mb-3">Ask a question about this developing story (max 500 characters). Answers are grounded strictly in submitted updates.</p>
+        <form id="st-ask-form" novalidate>
+          <div class="form-group">
+            <label class="form-label" for="st-ask-question">Your Question</label>
+            <textarea class="textarea" id="st-ask-question" name="question" required maxlength="500" placeholder="What do submitted updates say about current conditions?"></textarea>
+          </div>
+          <div id="st-ask-error" class="text-xs text-danger mb-2 hidden" role="alert"></div>
+          <div class="flex gap-2">
+            <button class="btn btn-primary" type="submit" id="st-ask-submit">Ask Assistant</button>
+            <button class="btn btn-outline" type="button" id="st-ask-cancel">Cancel</button>
+          </div>
+        </form>
+      `);
+      if (!m) return;
+      const qInput = m.querySelector("#st-ask-question");
+      const errBox = m.querySelector("#st-ask-error");
+      const submitBtn = m.querySelector("#st-ask-submit");
+      m.querySelector("#st-ask-close").onclick = closeModal;
+      m.querySelector("#st-ask-cancel").onclick = closeModal;
+      m.querySelector("#st-ask-form").onsubmit = async (ev) => {
+        ev.preventDefault();
+        const q = (qInput.value || "").trim();
+        errBox.classList.add("hidden");
+        errBox.textContent = "";
+        if (!q) {
+          errBox.textContent = "Please enter a question.";
+          errBox.classList.remove("hidden");
+          qInput.focus();
+          return;
+        }
+        if (q.length > 500) {
+          errBox.textContent = "Question must be at most 500 characters.";
+          errBox.classList.remove("hidden");
+          qInput.focus();
+          return;
+        }
+        submitBtn.disabled = true;
+        closeModal();
+        aiBox.classList.remove("hidden");
+        aiBox.innerHTML = `<span class="text-xs text-muted">Analyzing story updates...</span>`;
+        try {
+          const aRes = await apiFetch(`/api/stories/${st.id}/ai-ask`, { method: "POST", body: { question: q } });
+          aiBox.innerHTML = `
+            <strong class="text-sm">AI Context Assistant (${esc(aRes.provider)})</strong>
+            <p class="text-sm mt-1">${esc(aRes.answer)}</p>
+            <div class="text-xs text-muted">Grounded in ${aRes.citations.length} submitted story update(s).</div>
+          `;
+        } catch (err) {
+          aiBox.innerHTML = `<span class="text-xs text-muted">${esc(err.message)}</span>`;
+          showToast(err.message, "error");
+        }
+      };
     };
 
     const form = container.querySelector("#st-add-update-form");
@@ -1138,7 +1176,16 @@ export async function renderEventsAndPollsPage(container, state) {
     <div id="ep-body"></div>
   `;
   container.querySelectorAll("[data-eptab]").forEach((b) => {
-    b.onclick = () => { state.epTab = b.dataset.eptab; renderEventsAndPollsPage(container, state); };
+    b.onclick = () => {
+      const targetSub = b.dataset.eptab;
+      state.epTab = targetSub;
+      const targetHash = targetSub === "polls" ? "#polls" : "#events";
+      if (window.location.hash !== targetHash) {
+        window.location.hash = targetHash;
+      } else {
+        renderEventsAndPollsPage(container, state);
+      }
+    };
   });
 
   const body = container.querySelector("#ep-body");
@@ -1331,7 +1378,7 @@ export async function renderEventsAndPollsPage(container, state) {
     });
     body.querySelectorAll("[data-share-poll]").forEach((b) => {
       b.onclick = async () => {
-        if (navigator.clipboard) await navigator.clipboard.writeText(`${window.location.origin}/#events`);
+        if (navigator.clipboard) await navigator.clipboard.writeText(`${window.location.origin}/#polls`);
         showToast("Poll link copied!", "success");
       };
     });
@@ -1379,7 +1426,7 @@ export async function renderCommunitiesPage(container, state, sectionParam = nul
     state.epTab = "polls";
     activeSection = "events";
   } else if (activeSection === "events") {
-    if (!state.epTab) state.epTab = "events";
+    state.epTab = "events";
   } else if (!["groups", "civic", "events"].includes(activeSection)) {
     activeSection = state.communitiesTab || "groups";
   }

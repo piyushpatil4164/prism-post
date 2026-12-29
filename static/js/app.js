@@ -299,7 +299,7 @@ function toggleMobileDrawer() {
 function resolveNavKey(section) {
   if (section === "post") return "home";
   if (section === "pulse") return "explore";
-  if (["groups", "civic", "events"].includes(section)) return "communities";
+  if (["groups", "civic", "events", "polls"].includes(section)) return "communities";
   return section;
 }
 
@@ -358,6 +358,8 @@ async function route() {
     await renderCommunitiesPage(container, state, "groups", param);
   } else if (activeKey === "events") {
     await renderCommunitiesPage(container, state, "events", null);
+  } else if (activeKey === "polls") {
+    await renderCommunitiesPage(container, state, "polls", null);
   } else if (activeKey === "nearby") {
     await renderNearbyPage(container, state, updateShellUI);
   } else if (activeKey === "categories") {

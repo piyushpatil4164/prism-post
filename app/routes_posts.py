@@ -13,7 +13,9 @@ from app.utils import (
     apply_location_filters,
     create_notification,
     enrich_posts,
+    expand_category_ancestors,
     expand_category_ids,
+    expand_followed_category_ids,
     expand_location_ids,
     extract_hashtags,
     haversine_km,
@@ -344,16 +346,22 @@ async def list_posts(request: Request):
             order_clause = "ps.created_at DESC"
         elif feed == "for_you":
             if viewer_id:
-                # Boost followed users, followed categories, followed locations, and primary Mumbai/Palghar coverage
-                order_clause = """(
+                # Boost followed users, followed categories (including parent pillars), followed locations, and primary coverage
+                followed_cat_ids = expand_followed_category_ids(conn, viewer_id)
+                if followed_cat_ids:
+                    fcat_ph = ",".join("?" for _ in followed_cat_ids)
+                    cat_boost_sql = f"(CASE WHEN ps.category_id IN ({fcat_ph}) THEN 5 ELSE 0 END)"
+                else:
+                    cat_boost_sql = "0"
+                order_clause = f"""(
                     (CASE WHEN ps.is_breaking = 1 THEN 8 ELSE 0 END) +
                     (CASE WHEN ps.is_anonymous = 0 AND EXISTS(SELECT 1 FROM followers f WHERE f.follower_id = ? AND f.following_id = ps.author_id) THEN 6 ELSE 0 END) +
-                    (CASE WHEN EXISTS(SELECT 1 FROM category_follows cf WHERE cf.user_id = ? AND cf.category_id = ps.category_id) THEN 5 ELSE 0 END) +
+                    {cat_boost_sql} +
                     (CASE WHEN EXISTS(SELECT 1 FROM location_follows lf WHERE lf.user_id = ? AND lf.location_id = ps.location_id) THEN 5 ELSE 0 END) +
                     (CASE WHEN l.is_primary_coverage = 1 THEN 3 ELSE 0 END) +
                     (ps.likes_count * 0.5 + ps.comments_count * 0.8)
                 ) DESC, ps.created_at DESC"""
-                order_params.extend([viewer_id, viewer_id, viewer_id])
+                order_params.extend([viewer_id, *followed_cat_ids, viewer_id])
             else:
                 order_clause = "ps.is_breaking DESC, l.is_primary_coverage DESC, (ps.likes_count + ps.comments_count * 2) DESC, ps.created_at DESC"
 
@@ -636,16 +644,18 @@ async def create_post(request: Request):
                     skip_pref_check=True,
                 )
 
+            notify_cat_ids = expand_category_ancestors(conn, category_id)
+            cat_ph = ",".join("?" for _ in notify_cat_ids)
             cat_followers = conn.execute(
-                """
-                SELECT cf.user_id
+                f"""
+                SELECT DISTINCT cf.user_id
                 FROM category_follows cf
                 LEFT JOIN user_preferences up ON up.user_id = cf.user_id
-                WHERE cf.category_id = ? AND cf.user_id <> ?
+                WHERE cf.category_id IN ({cat_ph}) AND cf.user_id <> ?
                   AND COALESCE(up.notify_category_updates, 1) = 1
                 LIMIT 100
                 """,
-                (category_id, user["id"]),
+                (*notify_cat_ids, user["id"]),
             ).fetchall()
             for cf in cat_followers:
                 create_notification(

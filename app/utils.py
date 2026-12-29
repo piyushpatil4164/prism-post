@@ -126,6 +126,49 @@ def expand_category_ids(conn: Any, category_id: str) -> list[str]:
     return seen
 
 
+def expand_category_ancestors(conn: Any, category_id: str) -> list[str]:
+    """Return category_id plus all active ancestor category IDs safely without cycles."""
+    rows = conn.execute("SELECT id, parent_id FROM categories WHERE is_active = 1").fetchall()
+    parent_by_id = {r["id"]: r["parent_id"] for r in rows}
+    seen: list[str] = [category_id]
+    curr = parent_by_id.get(category_id)
+    while curr and curr in parent_by_id and curr not in seen:
+        seen.append(curr)
+        curr = parent_by_id.get(curr)
+    return seen
+
+
+def expand_followed_category_ids(conn: Any, user_id: str) -> list[str]:
+    """Expand a user's followed categories to include all active descendant category IDs."""
+    followed = [
+        r["category_id"]
+        for r in conn.execute("SELECT category_id FROM category_follows WHERE user_id = ?", (user_id,)).fetchall()
+    ]
+    if not followed:
+        return []
+    rows = conn.execute("SELECT id, parent_id FROM categories WHERE is_active = 1").fetchall()
+    children_map: dict[str, list[str]] = {}
+    for r in rows:
+        if r["parent_id"]:
+            children_map.setdefault(r["parent_id"], []).append(r["id"])
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    queue: list[str] = []
+    for cid in followed:
+        if cid not in seen_set:
+            seen_set.add(cid)
+            seen.append(cid)
+            queue.append(cid)
+    while queue:
+        curr = queue.pop(0)
+        for child_id in children_map.get(curr, []):
+            if child_id not in seen_set:
+                seen_set.add(child_id)
+                seen.append(child_id)
+                queue.append(child_id)
+    return seen
+
+
 def apply_location_filters(
     conn: Any,
     where: list[str],
