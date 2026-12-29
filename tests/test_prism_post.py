@@ -5169,6 +5169,77 @@ vm.runInContext(ecoCode, sandbox);
                 finally:
                     chk.close()
 
+            # 6b. Empty staging tables with matching column names but subtle schema incompatibilities MUST fail closed
+            subtle_incompat_cases = [
+                (
+                    "wrong_col_types",
+                    posts_v5_ddl.replace("likes_count INTEGER NOT NULL DEFAULT 0", "likes_count TEXT NOT NULL DEFAULT 0"),
+                    None,
+                ),
+                (
+                    "missing_notnull",
+                    posts_v5_ddl.replace("caption TEXT NOT NULL", "caption TEXT"),
+                    None,
+                ),
+                (
+                    "missing_primary_key",
+                    posts_v5_ddl.replace("id TEXT PRIMARY KEY", "id TEXT"),
+                    None,
+                ),
+                (
+                    "altered_foreign_key",
+                    posts_v5_ddl.replace(
+                        "author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE",
+                        "author_id TEXT NOT NULL REFERENCES users(id) ON DELETE SET NULL",
+                    ),
+                    None,
+                ),
+                (
+                    "weakened_check_with_false_misleading_text",
+                    posts_v5_ddl.replace(
+                        "CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading'))",
+                        "CHECK (verification_status IN ('community_submitted', 'false_misleading'))",
+                    ),
+                    None,
+                ),
+                (
+                    "unexpected_staging_index",
+                    posts_v5_ddl,
+                    "CREATE INDEX idx_unexpected_staging ON posts_v5(author_id);",
+                ),
+                (
+                    "extra_uniqueness_constraint",
+                    story_v5_ddl.replace("headline TEXT NOT NULL", "headline TEXT NOT NULL UNIQUE"),
+                    None,
+                ),
+            ]
+            for label, bad_ddl, extra_sql in subtle_incompat_cases:
+                db_sub = tmp_path / f"case6b_{label}.db"
+                _seed_pre005(db_sub)
+                staging_tbl = "story_updates_v5" if "story_updates_v5" in bad_ddl else "posts_v5"
+                c = get_connection(db_sub)
+                try:
+                    c.execute("PRAGMA foreign_keys = OFF;")
+                    c.execute(bad_ddl)
+                    if extra_sql:
+                        c.execute(extra_sql)
+                    c.commit()
+                finally:
+                    c.close()
+
+                with self.assertRaisesRegex(RuntimeError, "incompatible or incomplete schema"):
+                    init_db(db_sub, seed_demo=False)
+                chk = get_connection(db_sub)
+                try:
+                    tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    self.assertIn(staging_tbl, tabs, f"{label}: empty incompatible staging table must be preserved")
+                    self.assertEqual(chk.execute("SELECT caption FROM posts WHERE id = 'p-g-1'").fetchone()["caption"], "Preserved post caption")
+                    self.assertEqual(chk.execute("SELECT headline FROM story_updates WHERE id = 'su-g-1'").fetchone()["headline"], "Preserved story update")
+                    self.assertNotIn("false_misleading", chk.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='posts'").fetchone()["sql"])
+                    _assert_not_migrated(chk)
+                finally:
+                    chk.close()
+
             # 7. Original tables exist with empty compatible staging tables -> safe cleanup & completion
             db7 = tmp_path / "case7.db"
             _seed_pre005(db7)

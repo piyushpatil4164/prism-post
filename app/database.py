@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -448,25 +449,300 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)", (k, v))
 
 
-_EXPECTED_POSTS_V5_COLUMNS: set[str] = {
-    "id", "author_id", "caption", "description", "category_id", "location_id",
-    "location_label", "is_approximate_location", "latitude", "longitude",
-    "visibility", "is_anonymous", "verification_status", "is_breaking",
-    "is_sensitive", "language", "story_id", "likes_count", "comments_count",
-    "shares_count", "created_at", "updated_at", "subcategory",
-}
-_EXPECTED_STORY_UPDATES_V5_COLUMNS: set[str] = {
-    "id", "story_id", "post_id", "contributor_id", "update_type", "headline",
-    "body", "media_url", "media_type", "verification_status", "is_removed",
-    "created_at",
-}
+_POSTS_V5_DDL = """
+CREATE TABLE posts_v5 (
+    id TEXT PRIMARY KEY,
+    author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    caption TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    category_id TEXT NOT NULL REFERENCES categories(id),
+    location_id TEXT NOT NULL REFERENCES locations(id),
+    location_label TEXT NOT NULL DEFAULT '',
+    is_approximate_location INTEGER NOT NULL DEFAULT 0,
+    latitude REAL,
+    longitude REAL,
+    visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+    is_anonymous INTEGER NOT NULL DEFAULT 0,
+    verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+    is_breaking INTEGER NOT NULL DEFAULT 0,
+    is_sensitive INTEGER NOT NULL DEFAULT 0,
+    language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+    story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+    likes_count INTEGER NOT NULL DEFAULT 0,
+    comments_count INTEGER NOT NULL DEFAULT 0,
+    shares_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    subcategory TEXT NOT NULL DEFAULT ''
+);
+""".strip()
+
+_STORY_UPDATES_V5_DDL = """
+CREATE TABLE story_updates_v5 (
+    id TEXT PRIMARY KEY,
+    story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+    post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+    contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+    headline TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    media_url TEXT NOT NULL DEFAULT '',
+    media_type TEXT NOT NULL DEFAULT '',
+    verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+    is_removed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+""".strip()
+
+
+def _strip_sql_comments(sql: str) -> str:
+    """Strip SQL -- and /* */ comments while preserving string and quoted-identifier literals."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in {"'", '"'}:
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(sql[i])
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 1
+                        out.append(sql[i])
+                    else:
+                        i += 1
+                        break
+                i += 1
+            continue
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                i += 1
+            i += 2
+            out.append(" ")
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_sql_expr(expr: str) -> str:
+    """Normalize whitespace and non-literal SQL token case for constraint comparison."""
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                out.append(expr[i])
+                if expr[i] == "'":
+                    if i + 1 < n and expr[i + 1] == "'":
+                        i += 1
+                        out.append(expr[i])
+                    else:
+                        i += 1
+                        break
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            ident: list[str] = []
+            while i < n:
+                if expr[i] == '"':
+                    if i + 1 < n and expr[i + 1] == '"':
+                        ident.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                ident.append(expr[i].upper())
+                i += 1
+            out.append("".join(ident))
+            continue
+        if ch.isspace():
+            if out and out[-1] != " ":
+                out.append(" ")
+            i += 1
+            continue
+        out.append(ch.upper())
+        i += 1
+    collapsed = "".join(out).strip()
+    # Strip spaces around punctuation outside single-quoted literals cleanly.
+    res: list[str] = []
+    i = 0
+    m = len(collapsed)
+    while i < m:
+        if collapsed[i] == "'":
+            res.append(collapsed[i])
+            i += 1
+            while i < m:
+                res.append(collapsed[i])
+                if collapsed[i] == "'":
+                    if i + 1 < m and collapsed[i + 1] == "'":
+                        i += 1
+                        res.append(collapsed[i])
+                    else:
+                        i += 1
+                        break
+                i += 1
+            continue
+        if collapsed[i] == " " and (
+            (res and res[-1] in {"(", ","})
+            or (i + 1 < m and collapsed[i + 1] in {"(", ")", ","})
+        ):
+            i += 1
+            continue
+        res.append(collapsed[i])
+        i += 1
+    return "".join(res)
+
+
+def _extract_checks_and_tail(create_sql: str) -> tuple[tuple[str, ...], str]:
+    """Extract normalized CHECK (...) expressions and table-options tail from CREATE TABLE SQL."""
+    clean = _strip_sql_comments(create_sql)
+    checks: list[str] = []
+    n = len(clean)
+    i = 0
+    top_open_idx = -1
+    top_close_idx = -1
+    depth = 0
+
+    while i < n:
+        ch = clean[i]
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            while i < n:
+                if clean[i] == quote:
+                    if i + 1 < n and clean[i + 1] == quote:
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            if depth == 0 and top_open_idx == -1:
+                top_open_idx = i
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth == 0 and top_open_idx != -1 and top_close_idx == -1:
+                top_close_idx = i
+            i += 1
+            continue
+        if (
+            depth == 1
+            and clean[i : i + 5].upper() == "CHECK"
+            and (i == 0 or not (clean[i - 1].isalnum() or clean[i - 1] == "_"))
+        ):
+            j = i + 5
+            while j < n and clean[j].isspace():
+                j += 1
+            if j < n and clean[j] == "(":
+                c_depth = 0
+                k = j
+                while k < n:
+                    ck = clean[k]
+                    if ck in {"'", '"'}:
+                        q = ck
+                        k += 1
+                        while k < n:
+                            if clean[k] == q:
+                                if k + 1 < n and clean[k + 1] == q:
+                                    k += 2
+                                    continue
+                                k += 1
+                                break
+                            k += 1
+                        continue
+                    if ck == "(":
+                        c_depth += 1
+                    elif ck == ")":
+                        c_depth -= 1
+                        if c_depth == 0:
+                            checks.append(_normalize_sql_expr(clean[j + 1 : k]))
+                            break
+                    k += 1
+        i += 1
+
+    tail = _normalize_sql_expr(clean[top_close_idx + 1 :]) if top_close_idx != -1 else ""
+    return tuple(sorted(checks)), tail.rstrip(";")
+
+
+def _capture_table_signature(conn: sqlite3.Connection, table_name: str, create_sql: str) -> tuple:
+    """Capture ordered column definitions, FKs, indexes/uniqueness, CHECKs, and table tail."""
+    cols = tuple(
+        (
+            int(r["cid"]),
+            r["name"].lower(),
+            (r["type"] or "").strip().upper(),
+            int(r["notnull"]),
+            r["dflt_value"],
+            int(r["pk"]),
+        )
+        for r in conn.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+    )
+    fks = tuple(
+        sorted(
+            (
+                r["table"].lower(),
+                (r["from"] or "").lower(),
+                (r["to"] or "").lower(),
+                (r["on_update"] or "").upper(),
+                (r["on_delete"] or "").upper(),
+            )
+            for r in conn.execute(f'PRAGMA foreign_key_list("{table_name}")').fetchall()
+        )
+    )
+    indexes = []
+    for idx in conn.execute(f'PRAGMA index_list("{table_name}")').fetchall():
+        idx_name_escaped = idx["name"].replace('"', '""')
+        idx_cols = tuple(
+            (ic["name"] or "").lower()
+            for ic in conn.execute(f'PRAGMA index_info("{idx_name_escaped}")').fetchall()
+        )
+        indexes.append((int(idx["unique"]), idx["origin"], int(idx["partial"]), idx_cols))
+    indexes.sort()
+    checks, tail = _extract_checks_and_tail(create_sql)
+    return (cols, fks, tuple(indexes), checks, tail)
+
+
+def _expected_staging_signature(staging_name: str, ddl: str) -> tuple:
+    """Build canonical expected staging signature in an isolated in-memory SQLite connection."""
+    ref = sqlite3.connect(":memory:")
+    ref.row_factory = sqlite3.Row
+    try:
+        ref.execute("PRAGMA foreign_keys = OFF;")
+        ref.execute(ddl)
+        row = ref.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (staging_name,),
+        ).fetchone()
+        return _capture_table_signature(ref, staging_name, row["sql"] if row else ddl)
+    finally:
+        ref.close()
 
 
 def _inspect_staging_table_state(
     conn: sqlite3.Connection,
     orig_name: str,
     staging_name: str,
-    expected_cols: set[str],
+    expected_ddl: str,
     *,
     require_original: bool,
 ) -> bool:
@@ -488,9 +764,10 @@ def _inspect_staging_table_state(
             )
         return False
 
-    staging_cols = _table_columns(conn, staging_name)
     staging_sql = staging_row["sql"] or ""
-    schema_compatible = staging_cols == expected_cols and "false_misleading" in staging_sql
+    actual_sig = _capture_table_signature(conn, staging_name, staging_sql)
+    expected_sig = _expected_staging_signature(staging_name, expected_ddl)
+    schema_compatible = actual_sig == expected_sig
     has_rows = conn.execute(f"SELECT 1 FROM {staging_name} LIMIT 1").fetchone() is not None
 
     if not orig_row:
@@ -525,45 +802,17 @@ def _validate_migration_005_staging_state(
 ) -> tuple[bool, bool]:
     """Check posts/posts_v5 and story_updates/story_updates_v5 fail-closed before DDL runs."""
     clean_posts = _inspect_staging_table_state(
-        conn, "posts", "posts_v5", _EXPECTED_POSTS_V5_COLUMNS, require_original=require_originals
+        conn, "posts", "posts_v5", _POSTS_V5_DDL, require_original=require_originals
     )
     clean_stories = _inspect_staging_table_state(
-        conn, "story_updates", "story_updates_v5", _EXPECTED_STORY_UPDATES_V5_COLUMNS, require_original=require_originals
+        conn, "story_updates", "story_updates_v5", _STORY_UPDATES_V5_DDL, require_original=require_originals
     )
     return clean_posts, clean_stories
 
 
 def _rebuild_posts_v5(conn: sqlite3.Connection) -> None:
     """Rebuild posts with the expanded Stage 2 verification_status CHECK constraint inside an active transaction."""
-    conn.execute(
-        """
-        CREATE TABLE posts_v5 (
-            id TEXT PRIMARY KEY,
-            author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            caption TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            category_id TEXT NOT NULL REFERENCES categories(id),
-            location_id TEXT NOT NULL REFERENCES locations(id),
-            location_label TEXT NOT NULL DEFAULT '',
-            is_approximate_location INTEGER NOT NULL DEFAULT 0,
-            latitude REAL,
-            longitude REAL,
-            visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
-            is_anonymous INTEGER NOT NULL DEFAULT 0,
-            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
-            is_breaking INTEGER NOT NULL DEFAULT 0,
-            is_sensitive INTEGER NOT NULL DEFAULT 0,
-            language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
-            story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
-            likes_count INTEGER NOT NULL DEFAULT 0,
-            comments_count INTEGER NOT NULL DEFAULT 0,
-            shares_count INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-            subcategory TEXT NOT NULL DEFAULT ''
-        );
-        """
-    )
+    conn.execute(_POSTS_V5_DDL)
     conn.execute(
         """
         INSERT INTO posts_v5 (
@@ -595,24 +844,7 @@ def _rebuild_posts_v5(conn: sqlite3.Connection) -> None:
 
 def _rebuild_story_updates_v5(conn: sqlite3.Connection) -> None:
     """Rebuild story_updates with the expanded Stage 2 verification_status CHECK constraint inside an active transaction."""
-    conn.execute(
-        """
-        CREATE TABLE story_updates_v5 (
-            id TEXT PRIMARY KEY,
-            story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
-            post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
-            contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
-            headline TEXT NOT NULL,
-            body TEXT NOT NULL DEFAULT '',
-            media_url TEXT NOT NULL DEFAULT '',
-            media_type TEXT NOT NULL DEFAULT '',
-            verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
-            is_removed INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-        );
-        """
-    )
+    conn.execute(_STORY_UPDATES_V5_DDL)
     conn.execute(
         """
         INSERT INTO story_updates_v5 (
