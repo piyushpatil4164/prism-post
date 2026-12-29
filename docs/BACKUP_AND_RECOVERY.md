@@ -66,3 +66,6 @@ python -m app.backup verify /data/backups/prism_post_20261222T060000Z.db
    ```
    This automatically verifies integrity/FKs/schema, saves a `.pre_restore_<TIMESTAMP>.db` snapshot, restores via SQLite `.backup()` into a staging file, verifies staging, clears stale `-wal`/`-shm` sidecars, and atomically replaces `PRISM_DB_PATH`.
 4. **Restart the web service** and confirm `GET /api/health` returns `{"status": "ok", "app": "Prism Post", "db": "ok", ...}`.
+
+> [!NOTE]
+> **Fail-Closed Interrupted-Migration Guard (`app/database.py`):** Before executing `001`/`002` `CREATE TABLE IF NOT EXISTS` statements or Migration `005_stage2_categories_governance`, startup inspects `posts`/`posts_v5` and `story_updates`/`story_updates_v5`. If an original table is missing while a staging table exists, or if a staging table contains data or has an incompatible schema, startup intentionally **fails closed** (`RuntimeError`) without deleting staging data or marking Migration 005 complete. Preserve a copy of `/data/prism_post.db` before any manual repair, then inspect or restore from a verified backup using Section 4 above. See [STAGE2_DEPLOYMENT_AND_RECOVERY.md](STAGE2_DEPLOYMENT_AND_RECOVERY.md) for full Stage 2 code-rollback vs. DB-restore rules and `/data/uploads` handling.
