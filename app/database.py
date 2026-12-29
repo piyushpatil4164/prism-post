@@ -176,6 +176,7 @@ def init_db(db_path: Path | None = None, seed_demo: bool = True) -> None:
     upgrade_sql = upgrade_file.read_text(encoding="utf-8")
 
     with db_session(db_path) as conn:
+        _validate_migration_005_staging_state(conn, require_originals=False)
         conn.executescript(sql)
         conn.executescript(upgrade_sql)
         _apply_upgrade_migrations(conn)
@@ -447,9 +448,93 @@ def _apply_upgrade_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("INSERT OR IGNORE INTO platform_settings (key, value) VALUES (?, ?)", (k, v))
 
 
+_EXPECTED_POSTS_V5_COLUMNS: set[str] = {
+    "id", "author_id", "caption", "description", "category_id", "location_id",
+    "location_label", "is_approximate_location", "latitude", "longitude",
+    "visibility", "is_anonymous", "verification_status", "is_breaking",
+    "is_sensitive", "language", "story_id", "likes_count", "comments_count",
+    "shares_count", "created_at", "updated_at", "subcategory",
+}
+_EXPECTED_STORY_UPDATES_V5_COLUMNS: set[str] = {
+    "id", "story_id", "post_id", "contributor_id", "update_type", "headline",
+    "body", "media_url", "media_type", "verification_status", "is_removed",
+    "created_at",
+}
+
+
+def _inspect_staging_table_state(
+    conn: sqlite3.Connection,
+    orig_name: str,
+    staging_name: str,
+    expected_cols: set[str],
+    *,
+    require_original: bool,
+) -> bool:
+    """Validate original vs. Migration 005 staging table state; return True only if safe empty cleanup is allowed."""
+    orig_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (orig_name,),
+    ).fetchone()
+    staging_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (staging_name,),
+    ).fetchone()
+
+    if not staging_row:
+        if require_original and not orig_row:
+            raise RuntimeError(
+                f"Incomplete database state: required table '{orig_name}' is missing. "
+                "Preserve a copy of the database file and restore from a verified backup manually."
+            )
+        return False
+
+    staging_cols = _table_columns(conn, staging_name)
+    staging_sql = staging_row["sql"] or ""
+    schema_compatible = staging_cols == expected_cols and "false_misleading" in staging_sql
+    has_rows = conn.execute(f"SELECT 1 FROM {staging_name} LIMIT 1").fetchone() is not None
+
+    if not orig_row:
+        schema_note = " with an incompatible or incomplete schema" if not schema_compatible else ""
+        raise RuntimeError(
+            f"Incomplete Migration 005 state detected: '{orig_name}' is missing while staging table "
+            f"'{staging_name}' exists{schema_note}. Refusing to create an empty replacement table or drop "
+            f"'{staging_name}'. Preserve a backup copy of the database and recover manually from a verified backup."
+        )
+
+    if not schema_compatible:
+        raise RuntimeError(
+            f"Incomplete Migration 005 state detected: staging table '{staging_name}' exists alongside "
+            f"'{orig_name}' with an incompatible or incomplete schema. Refusing to drop or promote "
+            f"'{staging_name}'. Preserve a copy of the database file and inspect or restore from a verified backup manually."
+        )
+
+    if has_rows:
+        raise RuntimeError(
+            f"Incomplete Migration 005 state detected: staging table '{staging_name}' contains records "
+            f"alongside '{orig_name}'. Refusing to silently discard '{staging_name}'. "
+            "Preserve a copy of the database file and recover manually from a verified backup."
+        )
+
+    return True
+
+
+def _validate_migration_005_staging_state(
+    conn: sqlite3.Connection,
+    *,
+    require_originals: bool = False,
+) -> tuple[bool, bool]:
+    """Check posts/posts_v5 and story_updates/story_updates_v5 fail-closed before DDL runs."""
+    clean_posts = _inspect_staging_table_state(
+        conn, "posts", "posts_v5", _EXPECTED_POSTS_V5_COLUMNS, require_original=require_originals
+    )
+    clean_stories = _inspect_staging_table_state(
+        conn, "story_updates", "story_updates_v5", _EXPECTED_STORY_UPDATES_V5_COLUMNS, require_original=require_originals
+    )
+    return clean_posts, clean_stories
+
+
 def _rebuild_posts_v5(conn: sqlite3.Connection) -> None:
     """Rebuild posts with the expanded Stage 2 verification_status CHECK constraint inside an active transaction."""
-    conn.execute("DROP TABLE IF EXISTS posts_v5;")
     conn.execute(
         """
         CREATE TABLE posts_v5 (
@@ -510,7 +595,6 @@ def _rebuild_posts_v5(conn: sqlite3.Connection) -> None:
 
 def _rebuild_story_updates_v5(conn: sqlite3.Connection) -> None:
     """Rebuild story_updates with the expanded Stage 2 verification_status CHECK constraint inside an active transaction."""
-    conn.execute("DROP TABLE IF EXISTS story_updates_v5;")
     conn.execute(
         """
         CREATE TABLE story_updates_v5 (
@@ -547,7 +631,14 @@ def _rebuild_story_updates_v5(conn: sqlite3.Connection) -> None:
 
 def _apply_migration_005(conn: sqlite3.Connection) -> None:
     """Atomically apply Migration 005 (table rebuilds, indexes, category hierarchy, and version marker)."""
+    clean_posts_v5, clean_story_v5 = _validate_migration_005_staging_state(conn, require_originals=True)
+
     if conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone():
+        if clean_posts_v5 or clean_story_v5:
+            if clean_posts_v5:
+                conn.execute("DROP TABLE IF EXISTS posts_v5;")
+            if clean_story_v5:
+                conn.execute("DROP TABLE IF EXISTS story_updates_v5;")
         return
 
     posts_ddl_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()
@@ -577,10 +668,9 @@ def _apply_migration_005(conn: sqlite3.Connection) -> None:
         if "subcategory" not in post_cols:
             conn.execute("ALTER TABLE posts ADD COLUMN subcategory TEXT NOT NULL DEFAULT '';")
 
-        # Clean up any orphaned staging tables left behind by an earlier failed pre-fix attempt.
-        if posts_ddl_row:
+        if clean_posts_v5:
             conn.execute("DROP TABLE IF EXISTS posts_v5;")
-        if story_ddl_row:
+        if clean_story_v5:
             conn.execute("DROP TABLE IF EXISTS story_updates_v5;")
 
         if need_posts_rebuild:

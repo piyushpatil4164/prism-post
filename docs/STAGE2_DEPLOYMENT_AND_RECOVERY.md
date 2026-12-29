@@ -11,20 +11,16 @@ On Railway (`prism-post` / `production` / `prism-post-web`), **application code*
 
 ---
 
-## 2. Migration 005 Behavior (`005_stage2_categories_governance`)
+## 2. Migration 005 Behavior & Fail-Closed Guards (`005_stage2_categories_governance`)
 
-Implemented in `app/database.py` (`_apply_migration_005`):
+Implemented in `app/database.py` (`_validate_migration_005_staging_state` and `_apply_migration_005`):
 
-1. Commits any pending setup transaction before toggling `PRAGMA foreign_keys = OFF` outside any transaction.
-2. Runs the entire Stage 2 upgrade inside **one atomic `BEGIN IMMEDIATE ... COMMIT` transaction**:
-   - Ensures `categories.parent_id` and `posts.subcategory` exist.
-   - Cleans up any leftover staging tables (`posts_v5`, `story_updates_v5`) if an earlier unpatched run failed.
-   - Rebuilds `posts` and `story_updates` with `verification_status` expanded to include `false_misleading`, preserving all existing rows, constraints, and indexes.
-   - Creates `idx_categories_parent` and `idx_appeals_user_status`.
-   - Seeds the 5 parent category pillars (`cat-pillar-*`) and links the 8 existing `cat-*` categories via `_ensure_category_hierarchy()`.
-   - Verifies `PRAGMA foreign_key_check` is empty **before** committing.
-   - Records `005_stage2_categories_governance` in `schema_migrations` only at the end of the transaction.
-3. On any error, executes `conn.rollback()` (never `conn.commit()`), restores `PRAGMA foreign_keys = ON`, and prevents Uvicorn from serving traffic on a broken schema.
+1. **Pre-DDL incomplete-rebuild detection (before migrations 001 and 002):** `init_db()` inspects `sqlite_master` for `posts`, `posts_v5`, `story_updates`, and `story_updates_v5` **before** running `001_initial_sqlite.sql` or `002_upgrade_sqlite.sql`. Without this pre-check, `CREATE TABLE IF NOT EXISTS` in `001`/`002` could mask a missing original table by creating an empty replacement table. `_apply_migration_005()` runs the same validation with `require_originals=True` so direct invocations cannot bypass it.
+2. **Fail-closed staging-table rules:**
+   - **Original table missing while staging table exists:** Startup intentionally fails closed with `RuntimeError`, preserving the staging table and its records without creating an empty replacement table or marking Migration 005 complete.
+   - **Non-empty or schema-incompatible staging table:** Staging tables (`posts_v5`, `story_updates_v5`) are **never** deleted automatically if they contain rows or have an incomplete/incompatible schema, even when the original table is present. Only **empty** staging tables matching the expected v5 column set alongside intact original tables are cleaned up automatically.
+   - **Manual recovery & database preservation rule:** Any interrupted rebuild detected by these guards requires manual operator intervention: **always preserve a backup copy of the existing `/data/prism_post.db` file before attempting any repair**, then inspect or restore from a verified backup (`python -m app.backup restore ...`).
+3. **Single atomic upgrade transaction:** Commits any prior transaction, disables `PRAGMA foreign_keys = OFF` outside the transaction, then executes `ALTER TABLE` column checks, empty-staging cleanup, `posts` and `story_updates` rebuilds, indexes (`idx_categories_parent`, `idx_appeals_user_status`), `_ensure_category_hierarchy()`, in-transaction `PRAGMA foreign_key_check`, and `schema_migrations` marker inside **one atomic `BEGIN IMMEDIATE ... COMMIT` transaction**. On any exception, `conn.rollback()` executes (never `conn.commit()`), `PRAGMA foreign_keys = ON` is restored, and Uvicorn does not serve traffic on a broken schema.
 
 ---
 

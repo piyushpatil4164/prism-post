@@ -4793,13 +4793,59 @@ vm.runInContext(ecoCode, sandbox);
             init_db(db_hier_fail, seed_demo=False)
             _assert_005_migrated_cleanly(db_hier_fail, counts_4)
 
-            # 5. Pre-existing orphaned staging tables are cleaned up cleanly during migration
+            # 5. Pre-existing empty compatible staging tables alongside intact originals are cleaned up safely
             db_orphan = tmp_path / "orphan_recovery.db"
             counts_5 = _build_pre005_db(db_orphan)
             conn_o = get_connection(db_orphan)
             try:
-                conn_o.execute("CREATE TABLE posts_v5 (id TEXT PRIMARY KEY);")
-                conn_o.execute("CREATE TABLE story_updates_v5 (id TEXT PRIMARY KEY);")
+                conn_o.execute("PRAGMA foreign_keys = OFF;")
+                conn_o.execute(
+                    """
+                    CREATE TABLE posts_v5 (
+                        id TEXT PRIMARY KEY,
+                        author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        caption TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        category_id TEXT NOT NULL REFERENCES categories(id),
+                        location_id TEXT NOT NULL REFERENCES locations(id),
+                        location_label TEXT NOT NULL DEFAULT '',
+                        is_approximate_location INTEGER NOT NULL DEFAULT 0,
+                        latitude REAL,
+                        longitude REAL,
+                        visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+                        is_anonymous INTEGER NOT NULL DEFAULT 0,
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+                        is_breaking INTEGER NOT NULL DEFAULT 0,
+                        is_sensitive INTEGER NOT NULL DEFAULT 0,
+                        language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+                        story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+                        likes_count INTEGER NOT NULL DEFAULT 0,
+                        comments_count INTEGER NOT NULL DEFAULT 0,
+                        shares_count INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        subcategory TEXT NOT NULL DEFAULT ''
+                    );
+                    """
+                )
+                conn_o.execute(
+                    """
+                    CREATE TABLE story_updates_v5 (
+                        id TEXT PRIMARY KEY,
+                        story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+                        post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+                        contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+                        headline TEXT NOT NULL,
+                        body TEXT NOT NULL DEFAULT '',
+                        media_url TEXT NOT NULL DEFAULT '',
+                        media_type TEXT NOT NULL DEFAULT '',
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+                        is_removed INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                    );
+                    """
+                )
                 conn_o.commit()
             finally:
                 conn_o.close()
@@ -4821,6 +4867,352 @@ vm.runInContext(ecoCode, sandbox);
                 self.assertIn("false_misleading", conn_f.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'story_updates'").fetchone()["sql"])
             finally:
                 conn_f.close()
+
+    def test_32_stage2_migration_005_incomplete_state_guards(self):
+        from app import database as db_mod
+
+        migrations_dir = Path(__file__).resolve().parent.parent / "migrations"
+        posts_v5_ddl = """
+            CREATE TABLE posts_v5 (
+                id TEXT PRIMARY KEY,
+                author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                caption TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                category_id TEXT NOT NULL REFERENCES categories(id),
+                location_id TEXT NOT NULL REFERENCES locations(id),
+                location_label TEXT NOT NULL DEFAULT '',
+                is_approximate_location INTEGER NOT NULL DEFAULT 0,
+                latitude REAL,
+                longitude REAL,
+                visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+                is_anonymous INTEGER NOT NULL DEFAULT 0,
+                verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+                is_breaking INTEGER NOT NULL DEFAULT 0,
+                is_sensitive INTEGER NOT NULL DEFAULT 0,
+                language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+                story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+                likes_count INTEGER NOT NULL DEFAULT 0,
+                comments_count INTEGER NOT NULL DEFAULT 0,
+                shares_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                subcategory TEXT NOT NULL DEFAULT ''
+            );
+        """
+        story_v5_ddl = """
+            CREATE TABLE story_updates_v5 (
+                id TEXT PRIMARY KEY,
+                story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+                post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+                contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+                headline TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                media_url TEXT NOT NULL DEFAULT '',
+                media_type TEXT NOT NULL DEFAULT '',
+                verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected', 'false_misleading')),
+                is_removed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+        """
+
+        def _seed_pre005(db_path: Path, *, with_child_fk_rows: bool = True) -> None:
+            conn = get_connection(db_path)
+            try:
+                conn.executescript((migrations_dir / "001_initial_sqlite.sql").read_text(encoding="utf-8"))
+                conn.executescript((migrations_dir / "002_upgrade_sqlite.sql").read_text(encoding="utf-8"))
+                conn.commit()
+                conn.execute("PRAGMA foreign_keys = OFF;")
+                conn.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    DROP TABLE posts;
+                    CREATE TABLE posts (
+                        id TEXT PRIMARY KEY,
+                        author_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        caption TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        category_id TEXT NOT NULL REFERENCES categories(id),
+                        location_id TEXT NOT NULL REFERENCES locations(id),
+                        location_label TEXT NOT NULL DEFAULT '',
+                        is_approximate_location INTEGER NOT NULL DEFAULT 0,
+                        latitude REAL,
+                        longitude REAL,
+                        visibility TEXT NOT NULL DEFAULT 'public' CHECK (visibility IN ('public', 'followers', 'removed')),
+                        is_anonymous INTEGER NOT NULL DEFAULT 0,
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+                        is_breaking INTEGER NOT NULL DEFAULT 0,
+                        is_sensitive INTEGER NOT NULL DEFAULT 0,
+                        language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+                        story_id TEXT REFERENCES live_stories(id) ON DELETE SET NULL,
+                        likes_count INTEGER NOT NULL DEFAULT 0,
+                        comments_count INTEGER NOT NULL DEFAULT 0,
+                        shares_count INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                        subcategory TEXT NOT NULL DEFAULT ''
+                    );
+                    DROP TABLE story_updates;
+                    CREATE TABLE story_updates (
+                        id TEXT PRIMARY KEY,
+                        story_id TEXT NOT NULL REFERENCES live_stories(id) ON DELETE CASCADE,
+                        post_id TEXT REFERENCES posts(id) ON DELETE SET NULL,
+                        contributor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        update_type TEXT NOT NULL DEFAULT 'report' CHECK (update_type IN ('report', 'photo', 'video', 'traffic', 'observation', 'official')),
+                        headline TEXT NOT NULL,
+                        body TEXT NOT NULL DEFAULT '',
+                        media_url TEXT NOT NULL DEFAULT '',
+                        media_type TEXT NOT NULL DEFAULT '',
+                        verification_status TEXT NOT NULL DEFAULT 'community_submitted' CHECK (verification_status IN ('community_submitted', 'under_review', 'verified', 'disputed', 'corrected')),
+                        is_removed INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                    );
+                    COMMIT;
+                    """
+                )
+                conn.execute("PRAGMA foreign_keys = ON;")
+                conn.execute(
+                    "INSERT INTO users (id, username, email, password_hash, email_verified) VALUES ('user-admin-001', ?, ?, 'hash', 1)",
+                    (settings.ADMIN_USERNAME, settings.ADMIN_EMAIL),
+                )
+                conn.execute("INSERT INTO profiles (user_id, display_name) VALUES ('user-admin-001', 'Admin')")
+                conn.execute("INSERT INTO user_roles (user_id, role) VALUES ('user-admin-001', 'admin')")
+                conn.execute(
+                    "INSERT INTO users (id, username, email, password_hash, email_verified) VALUES ('u-g-1', 'guard_user', 'guard@example.com', 'hash', 1)"
+                )
+                conn.execute("INSERT INTO profiles (user_id, display_name) VALUES ('u-g-1', 'Guard User')")
+                conn.execute(
+                    "INSERT INTO categories (id, name, slug, allow_anonymous) VALUES ('cat-traffic', 'Traffic & Transport', 'traffic-transport', 1)"
+                )
+                conn.execute("ALTER TABLE categories ADD COLUMN parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL")
+                conn.execute("INSERT INTO locations (id, name, slug, area_type) VALUES ('loc-mumbai', 'Mumbai', 'mumbai', 'city')")
+                conn.execute(
+                    "INSERT INTO live_stories (id, title, summary, category_id, location_id, created_by) VALUES ('st-g-1', 'Guard Story', 'Ongoing', 'cat-traffic', 'loc-mumbai', 'u-g-1')"
+                )
+                conn.execute(
+                    "INSERT INTO posts (id, author_id, caption, category_id, location_id) VALUES ('p-g-1', 'u-g-1', 'Preserved post caption', 'cat-traffic', 'loc-mumbai')"
+                )
+                if with_child_fk_rows:
+                    conn.execute(
+                        "INSERT INTO story_updates (id, story_id, post_id, contributor_id, headline) VALUES ('su-g-1', 'st-g-1', 'p-g-1', 'u-g-1', 'Preserved story update')"
+                    )
+                for ver in ("002_upgrade", "003_stage0_search_events", "004_stage0_db_indexes"):
+                    conn.execute("INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (ver,))
+                conn.commit()
+            finally:
+                conn.close()
+
+        def _assert_not_migrated(conn: sqlite3.Connection) -> None:
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone()
+            )
+            self.assertIsNone(
+                conn.execute("SELECT 1 FROM categories WHERE id LIKE 'cat-pillar-%'").fetchone()
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+
+            # 1. posts_v5 contains records; posts is missing (through init_db AND direct _apply_migration_005)
+            for call_mode in ("init_db", "direct"):
+                db1 = tmp_path / f"case1_{call_mode}.db"
+                _seed_pre005(db1)
+                c = get_connection(db1)
+                try:
+                    c.execute("PRAGMA foreign_keys = OFF;")
+                    c.executescript(f"BEGIN IMMEDIATE; {posts_v5_ddl} INSERT INTO posts_v5 SELECT * FROM posts; DROP TABLE posts; COMMIT;")
+                finally:
+                    c.close()
+
+                if call_mode == "init_db":
+                    with self.assertRaisesRegex(RuntimeError, "posts.*missing.*posts_v5.*manual|recover manually"):
+                        init_db(db1, seed_demo=False)
+                else:
+                    c_dir = get_connection(db1)
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "posts.*missing.*posts_v5"):
+                            db_mod._apply_migration_005(c_dir)
+                    finally:
+                        c_dir.close()
+
+                chk = get_connection(db1)
+                try:
+                    tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    self.assertNotIn("posts", tabs)
+                    self.assertIn("posts_v5", tabs)
+                    self.assertEqual(chk.execute("SELECT caption FROM posts_v5 WHERE id = 'p-g-1'").fetchone()["caption"], "Preserved post caption")
+                    _assert_not_migrated(chk)
+                finally:
+                    chk.close()
+
+            # 2. story_updates_v5 contains records; story_updates is missing
+            db2 = tmp_path / "case2.db"
+            _seed_pre005(db2)
+            c = get_connection(db2)
+            try:
+                c.execute("PRAGMA foreign_keys = OFF;")
+                c.executescript(f"BEGIN IMMEDIATE; {story_v5_ddl} INSERT INTO story_updates_v5 SELECT * FROM story_updates; DROP TABLE story_updates; COMMIT;")
+            finally:
+                c.close()
+
+            with self.assertRaisesRegex(RuntimeError, "story_updates.*missing.*story_updates_v5.*backup"):
+                init_db(db2, seed_demo=False)
+            chk = get_connection(db2)
+            try:
+                tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertNotIn("story_updates", tabs)
+                self.assertIn("story_updates_v5", tabs)
+                self.assertEqual(chk.execute("SELECT headline FROM story_updates_v5 WHERE id = 'su-g-1'").fetchone()["headline"], "Preserved story update")
+                _assert_not_migrated(chk)
+            finally:
+                chk.close()
+
+            # 3. Both original tables missing; both staging tables contain records
+            db3 = tmp_path / "case3.db"
+            _seed_pre005(db3)
+            c = get_connection(db3)
+            try:
+                c.execute("PRAGMA foreign_keys = OFF;")
+                c.executescript(
+                    f"""
+                    BEGIN IMMEDIATE;
+                    {posts_v5_ddl}
+                    INSERT INTO posts_v5 SELECT * FROM posts;
+                    DROP TABLE posts;
+                    {story_v5_ddl}
+                    INSERT INTO story_updates_v5 SELECT * FROM story_updates;
+                    DROP TABLE story_updates;
+                    COMMIT;
+                    """
+                )
+            finally:
+                c.close()
+
+            with self.assertRaisesRegex(RuntimeError, "Incomplete Migration 005 state detected"):
+                init_db(db3, seed_demo=False)
+            chk = get_connection(db3)
+            try:
+                tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertNotIn("posts", tabs)
+                self.assertNotIn("story_updates", tabs)
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM posts_v5").fetchone()["c"], 1)
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM story_updates_v5").fetchone()["c"], 1)
+                _assert_not_migrated(chk)
+            finally:
+                chk.close()
+
+            # 4. posts exists AND posts_v5 contains records -> fail closed, preserve both
+            db4 = tmp_path / "case4.db"
+            _seed_pre005(db4)
+            c = get_connection(db4)
+            try:
+                c.execute("PRAGMA foreign_keys = OFF;")
+                c.executescript(f"BEGIN IMMEDIATE; {posts_v5_ddl} INSERT INTO posts_v5 SELECT * FROM posts; COMMIT;")
+            finally:
+                c.close()
+
+            with self.assertRaisesRegex(RuntimeError, "posts_v5.*contains records.*manually"):
+                init_db(db4, seed_demo=False)
+            chk = get_connection(db4)
+            try:
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM posts").fetchone()["c"], 1)
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM posts_v5").fetchone()["c"], 1)
+                _assert_not_migrated(chk)
+            finally:
+                chk.close()
+
+            # 5. story_updates exists AND story_updates_v5 contains records -> fail closed, preserve both
+            db5 = tmp_path / "case5.db"
+            _seed_pre005(db5)
+            c = get_connection(db5)
+            try:
+                c.execute("PRAGMA foreign_keys = OFF;")
+                c.executescript(f"BEGIN IMMEDIATE; {story_v5_ddl} INSERT INTO story_updates_v5 SELECT * FROM story_updates; COMMIT;")
+            finally:
+                c.close()
+
+            with self.assertRaisesRegex(RuntimeError, "story_updates_v5.*contains records.*manually"):
+                init_db(db5, seed_demo=False)
+            chk = get_connection(db5)
+            try:
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM story_updates").fetchone()["c"], 1)
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM story_updates_v5").fetchone()["c"], 1)
+                _assert_not_migrated(chk)
+            finally:
+                chk.close()
+
+            # 6. Staging exists with an incompatible schema (both alongside original and when original is missing)
+            for orig_missing in (False, True):
+                db6 = tmp_path / f"case6_{orig_missing}.db"
+                _seed_pre005(db6)
+                c = get_connection(db6)
+                try:
+                    c.execute("PRAGMA foreign_keys = OFF;")
+                    if orig_missing:
+                        c.execute("DROP TABLE posts;")
+                    c.execute("CREATE TABLE posts_v5 (id TEXT PRIMARY KEY, unexpected_col TEXT);")
+                    c.execute("INSERT INTO posts_v5 VALUES ('p-incompat', 'keep-me');")
+                    c.commit()
+                finally:
+                    c.close()
+
+                with self.assertRaisesRegex(RuntimeError, "incompatible or incomplete schema"):
+                    init_db(db6, seed_demo=False)
+                chk = get_connection(db6)
+                try:
+                    tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    self.assertIn("posts_v5", tabs)
+                    if orig_missing:
+                        self.assertNotIn("posts", tabs)
+                    self.assertEqual(chk.execute("SELECT unexpected_col FROM posts_v5 WHERE id = 'p-incompat'").fetchone()["unexpected_col"], "keep-me")
+                    _assert_not_migrated(chk)
+                finally:
+                    chk.close()
+
+            # 7. Original tables exist with empty compatible staging tables -> safe cleanup & completion
+            db7 = tmp_path / "case7.db"
+            _seed_pre005(db7)
+            c = get_connection(db7)
+            try:
+                c.execute("PRAGMA foreign_keys = OFF;")
+                c.executescript(f"BEGIN IMMEDIATE; {posts_v5_ddl} {story_v5_ddl} COMMIT;")
+            finally:
+                c.close()
+
+            init_db(db7, seed_demo=False)
+            chk = get_connection(db7)
+            try:
+                tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertIn("posts", tabs)
+                self.assertIn("story_updates", tabs)
+                self.assertNotIn("posts_v5", tabs)
+                self.assertNotIn("story_updates_v5", tabs)
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM posts").fetchone()["c"], 1)
+                self.assertEqual(chk.execute("SELECT COUNT(*) AS c FROM story_updates").fetchone()["c"], 1)
+                self.assertIsNotNone(chk.execute("SELECT 1 FROM schema_migrations WHERE version = '005_stage2_categories_governance'").fetchone())
+            finally:
+                chk.close()
+
+            # 8. Missing original table with ZERO child foreign-key rows -> detection still fails closed independently of FKs
+            db8 = tmp_path / "case8_zero_fk.db"
+            _seed_pre005(db8, with_child_fk_rows=False)
+            c = get_connection(db8)
+            try:
+                c.execute("PRAGMA foreign_keys = OFF;")
+                c.executescript(f"BEGIN IMMEDIATE; {posts_v5_ddl} INSERT INTO posts_v5 SELECT * FROM posts; DROP TABLE posts; COMMIT;")
+            finally:
+                c.close()
+
+            with self.assertRaisesRegex(RuntimeError, "posts.*missing.*posts_v5"):
+                init_db(db8, seed_demo=False)
+            chk = get_connection(db8)
+            try:
+                tabs = {r["name"] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                self.assertNotIn("posts", tabs)
+                self.assertEqual(chk.execute("SELECT caption FROM posts_v5 WHERE id = 'p-g-1'").fetchone()["caption"], "Preserved post caption")
+                _assert_not_migrated(chk)
+            finally:
+                chk.close()
 
 
 if __name__ == "__main__":
