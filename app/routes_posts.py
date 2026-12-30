@@ -19,8 +19,10 @@ from app.utils import (
     expand_location_ids,
     extract_hashtags,
     haversine_km,
+    is_media_file_referenced,
     normalize_post_type,
     parse_int_query,
+    safe_delete_upload_file,
     save_uploaded_media,
     validate_date_range,
 )
@@ -764,10 +766,22 @@ async def delete_post(request: Request):
             raise HTTPException(status_code=404, detail="Post not found.")
         if existing["author_id"] != user["id"] and user["role"] not in {"moderator", "admin"}:
             raise HTTPException(status_code=403, detail="You do not have permission to delete this post.")
+        media_rows = conn.execute(
+            "SELECT file_path, url FROM post_media WHERE post_id = ?",
+            (post_id,),
+        ).fetchall()
         conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
-        return {"deleted": True, "post_id": post_id}
+        files_to_unlink = [
+            row["file_path"]
+            for row in media_rows
+            if not is_media_file_referenced(conn, row["file_path"], row["url"])
+        ]
+        return files_to_unlink
 
-    return JSONResponse(await run_db_async(_work))
+    files_to_unlink = await run_db_async(_work)
+    for file_path in files_to_unlink:
+        safe_delete_upload_file(file_path)
+    return JSONResponse({"deleted": True, "post_id": post_id})
 
 
 async def toggle_like(request: Request):
@@ -988,11 +1002,21 @@ async def post_evidence(request: Request):
         evidence_url = str(form.get("evidence_url", "")).strip()
         record_type = str(form.get("record_type", "evidence")).strip()
         media_file = form.get("media")
-    else:
-        body = await request.json()
+    elif "application/json" in ct:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body.")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object.")
         evidence_text = str(body.get("evidence_text", "")).strip()
         evidence_url = str(body.get("evidence_url", "")).strip()
         record_type = str(body.get("record_type", "evidence")).strip()
+    else:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported Content-Type. Use application/json or multipart/form-data.",
+        )
 
     if record_type not in {"evidence", "correction"}:
         record_type = "evidence"

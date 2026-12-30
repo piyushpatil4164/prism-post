@@ -1080,7 +1080,14 @@ export async function openCommentsModal(postId, state, onChanged) {
       };
     }
   }
-  await load();
+  try {
+    await load();
+    return true;
+  } catch (err) {
+    closeModal();
+    showToast((err && err.message) || "Post not found or unavailable.", "error");
+    return false;
+  }
 }
 
 export async function openEvidenceModal(postId, state) {
@@ -1154,7 +1161,14 @@ export async function openEvidenceModal(postId, state) {
       };
     }
   }
-  await load();
+  try {
+    await load();
+    return true;
+  } catch (err) {
+    closeModal();
+    showToast((err && err.message) || "Post not found or unavailable.", "error");
+    return false;
+  }
 }
 
 export function openReportModal(targetType, targetId, state, onReported) {

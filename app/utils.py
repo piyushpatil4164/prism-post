@@ -556,39 +556,70 @@ def _save_avatar_sync(raw_bytes: bytes) -> str:
         return f"/uploads/{out_name}"
 
 
-async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
+media_logger = logging.getLogger("prism_post.media")
+_UPLOAD_CHUNK_BYTES = 256 * 1024  # 256 KB streaming chunks
+
+
+async def _read_upload_chunks_bounded(upload: UploadFile, max_bytes: int, limit_error: str) -> bytes:
+    """Read an uploaded file in bounded chunks, aborting immediately if max_bytes is exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=400, detail=limit_error)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _stream_video_to_file(upload: UploadFile, content_type: str, file_id: str) -> dict[str, Any]:
+    """Stream video upload chunks to a staging file, validating signature and size incrementally."""
+    tmp_path = settings.UPLOADS_DIR / f".{file_id}.upload.tmp"
+    head_buf = bytearray()
+    size = 0
+    ext = ""
+    sig_checked = False
+    tmp_file = None
+
     try:
-        raw_bytes = await upload.read()
-    finally:
-        await upload.close()
+        while True:
+            chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > settings.MAX_VIDEO_BYTES:
+                raise HTTPException(status_code=400, detail="Video exceeds the 50 MB limit.")
 
-    size = len(raw_bytes)
-    if size == 0:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            if len(head_buf) < 64:
+                needed = 64 - len(head_buf)
+                head_buf.extend(chunk[:needed])
+            if not sig_checked and len(head_buf) >= 32:
+                ok, ext = _detect_video_signature(bytes(head_buf), content_type)
+                if not ok:
+                    raise HTTPException(status_code=400, detail="Invalid video file signature. Allowed: MP4, WebM, MOV.")
+                sig_checked = True
 
-    content_type = (upload.content_type or "").lower().split(";")[0].strip()
-    settings.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    file_id = new_id()
+            if tmp_file is None:
+                tmp_file = open(tmp_path, "wb")
+            await anyio.to_thread.run_sync(tmp_file.write, chunk)
 
-    if content_type in settings.ALLOWED_IMAGE_MIMES:
-        if size > settings.MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=400, detail="Image exceeds the 10 MB limit.")
-        try:
-            return await anyio.to_thread.run_sync(_save_image_sync, raw_bytes, content_type, file_id)
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid or corrupted image file.")
+        if size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        if not sig_checked:
+            ok, ext = _detect_video_signature(bytes(head_buf), content_type)
+            if not ok:
+                raise HTTPException(status_code=400, detail="Invalid video file signature. Allowed: MP4, WebM, MOV.")
 
-    if content_type in settings.ALLOWED_VIDEO_MIMES:
-        if size > settings.MAX_VIDEO_BYTES:
-            raise HTTPException(status_code=400, detail="Video exceeds the 50 MB limit.")
-        ok, ext = _detect_video_signature(raw_bytes[:64], content_type)
-        if not ok:
-            raise HTTPException(status_code=400, detail="Invalid video file signature. Allowed: MP4, WebM, MOV.")
+        if tmp_file is not None:
+            await anyio.to_thread.run_sync(tmp_file.close)
+            tmp_file = None
+
         out_name = f"{file_id}{ext}"
         out_path = settings.UPLOADS_DIR / out_name
-        await anyio.to_thread.run_sync(out_path.write_bytes, raw_bytes)
+        await anyio.to_thread.run_sync(os.replace, tmp_path, out_path)
         return {
             "media_type": "video",
             "file_path": f"uploads/{out_name}",
@@ -599,24 +630,137 @@ async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
             "width": None,
             "height": None,
         }
+    except BaseException:
+        if tmp_file is not None:
+            try:
+                tmp_file.close()
+            except OSError:
+                pass
+            tmp_file = None
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
-    raise HTTPException(
-        status_code=400,
-        detail="Unsupported file type. Upload JPEG, PNG, WebP, GIF images or MP4, WebM, MOV videos.",
-    )
+
+async def save_uploaded_media(upload: UploadFile) -> dict[str, Any]:
+    content_type = (upload.content_type or "").lower().split(";")[0].strip()
+    is_image = content_type in settings.ALLOWED_IMAGE_MIMES
+    is_video = content_type in settings.ALLOWED_VIDEO_MIMES
+    if not is_image and not is_video:
+        await upload.close()
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload JPEG, PNG, WebP, GIF images or MP4, WebM, MOV videos.",
+        )
+
+    settings.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    file_id = new_id()
+
+    try:
+        if is_image:
+            raw_bytes = await _read_upload_chunks_bounded(
+                upload,
+                settings.MAX_IMAGE_BYTES,
+                "Image exceeds the 10 MB limit.",
+            )
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+            try:
+                return await anyio.to_thread.run_sync(_save_image_sync, raw_bytes, content_type, file_id)
+            except HTTPException:
+                raise
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid or corrupted image file.")
+
+        return await _stream_video_to_file(upload, content_type, file_id)
+    finally:
+        await upload.close()
 
 
 async def save_avatar_image(upload: UploadFile) -> str:
     try:
-        raw_bytes = await upload.read()
+        raw_bytes = await _read_upload_chunks_bounded(
+            upload,
+            5 * 1024 * 1024,
+            "Avatar image must be non-empty and under 5 MB.",
+        )
     finally:
         await upload.close()
-    if len(raw_bytes) == 0 or len(raw_bytes) > 5 * 1024 * 1024:
+    if not raw_bytes:
         raise HTTPException(status_code=400, detail="Avatar image must be non-empty and under 5 MB.")
     try:
         return await anyio.to_thread.run_sync(_save_avatar_sync, raw_bytes)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid profile image.")
+
+
+def _normalize_upload_refs(file_path: str, url: str = "") -> tuple[str, str, str] | None:
+    """Return (basename, 'uploads/<name>', '/uploads/<name>') only for valid local upload references."""
+    raw = (file_path or "").strip()
+    if not raw and url:
+        raw = url.strip().lstrip("/")
+    if not raw or "\\" in raw:
+        return None
+    if raw.startswith("uploads/"):
+        rel = raw[len("uploads/"):]
+    else:
+        rel = raw
+    if not rel or "/" in rel or rel in {".", ".."} or ".." in rel:
+        return None
+    return rel, f"uploads/{rel}", f"/uploads/{rel}"
+
+
+def is_media_file_referenced(conn: Any, file_path: str, url: str = "") -> bool:
+    """Return True if any database record still references the upload file."""
+    refs = _normalize_upload_refs(file_path, url)
+    if not refs:
+        return True
+    name, rel_path, pub_url = refs
+    checks = (
+        ("SELECT 1 FROM post_media WHERE file_path IN (?, ?) OR url IN (?, ?) LIMIT 1", (rel_path, name, pub_url, rel_path)),
+        ("SELECT 1 FROM verification_records WHERE media_url IN (?, ?) LIMIT 1", (pub_url, rel_path)),
+        ("SELECT 1 FROM story_updates WHERE media_url IN (?, ?) LIMIT 1", (pub_url, rel_path)),
+        ("SELECT 1 FROM civic_issues WHERE media_url IN (?, ?) LIMIT 1", (pub_url, rel_path)),
+        ("SELECT 1 FROM group_posts WHERE media_url IN (?, ?) LIMIT 1", (pub_url, rel_path)),
+        ("SELECT 1 FROM events WHERE media_url IN (?, ?) LIMIT 1", (pub_url, rel_path)),
+        ("SELECT 1 FROM profiles WHERE avatar_url IN (?, ?) LIMIT 1", (pub_url, rel_path)),
+    )
+    for sql, params in checks:
+        if conn.execute(sql, params).fetchone():
+            return True
+    return False
+
+
+def safe_delete_upload_file(file_path: str) -> bool:
+    """Safely delete an unreferenced upload file strictly inside UPLOADS_DIR without following symlinks."""
+    refs = _normalize_upload_refs(file_path)
+    if not refs:
+        media_logger.warning("Skipped unsafe upload cleanup path: %r", file_path)
+        return False
+    name, _, _ = refs
+    try:
+        uploads_root = settings.UPLOADS_DIR
+        if uploads_root.is_symlink():
+            media_logger.warning("Skipped upload cleanup because UPLOADS_DIR is a symlink")
+            return False
+        uploads_resolved = uploads_root.resolve()
+        candidate = uploads_root / name
+        if candidate.is_symlink():
+            media_logger.warning("Skipped upload cleanup for symlink path: %s", name)
+            return False
+        candidate_resolved = candidate.resolve()
+        if candidate_resolved.parent != uploads_resolved or not candidate_resolved.is_relative_to(uploads_resolved):
+            media_logger.warning("Skipped upload cleanup outside UPLOADS_DIR: %s", name)
+            return False
+        if not candidate.exists():
+            return False
+        candidate.unlink()
+        return True
+    except OSError as exc:
+        media_logger.warning("Failed to delete orphaned upload %s: %s", name, exc)
+        return False
 
 
 def create_notification(

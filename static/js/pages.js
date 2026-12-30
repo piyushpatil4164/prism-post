@@ -2299,21 +2299,25 @@ export async function renderAdminPage(container, state) {
   } else if (activeTab === "backups" && isAdmin) {
     const bkRes = await apiFetch("/api/admin/backups");
     const bh = bkRes.health || {};
+    const lastBackupAt = bh.last_success_at || bh.last_attempt_at || bh.latest_backup_at || "";
     body.innerHTML = `
       <div class="card mb-3">
         <div class="flex-between flex-wrap mb-2">
           <div>
             <h3 style="margin:0;font-size:1rem;">Database Backups (${bh.backups_count || 0})</h3>
-            <div class="text-xs text-muted">Status: <strong>${esc(bh.health || "unknown")}</strong> &middot; Last backup: ${bh.latest_backup_at ? timeAgo(bh.latest_backup_at) : "None yet"}</div>
+            <div class="text-xs text-muted">Status: <strong>${esc(bh.health || "unknown")}</strong> &middot; Last backup: ${lastBackupAt ? timeAgo(lastBackupAt) : "None yet"}</div>
           </div>
           <button class="btn btn-primary btn-sm" id="adm-create-backup-btn">+ Create Backup Now</button>
         </div>
-        ${(bkRes.backups || []).slice(0, 8).map((b) => `
+        ${(bkRes.backups || []).slice(0, 8).map((b) => {
+          const backupTs = b.modified_at || b.created_at || "";
+          return `
           <div class="flex-between text-xs comment-item">
             <span><strong>${esc(b.filename)}</strong></span>
-            <span class="text-muted">${(Number(b.size_bytes || 0) / 1024).toFixed(1)} KB &middot; ${esc(b.created_at || "")}</span>
+            <span class="text-muted">${(Number(b.size_bytes || 0) / 1024).toFixed(1)} KB${backupTs ? ` &middot; ${esc(backupTs)}` : ""}</span>
           </div>
-        `).join("") || `<div class="text-xs text-muted">No backups recorded yet.</div>`}
+        `;
+        }).join("") || `<div class="text-xs text-muted">No backups recorded yet.</div>`}
       </div>
 
       <div class="card">

@@ -161,6 +161,10 @@ class SecurityAndHardeningMiddleware:
                 ]
                 if is_https:
                     pairs.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))
+                if path.startswith("/static/js/") or path.startswith("/static/css/") or path == "/static/index.html":
+                    pairs.append((b"cache-control", b"no-cache"))
+                elif path.startswith("/static/"):
+                    pairs.append((b"cache-control", b"public, max-age=86400"))
                 for key, val in pairs:
                     if key not in existing:
                         headers.append((key, val))
@@ -232,7 +236,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 async def index_page(request: Request):
-    return FileResponse(settings.STATIC_DIR / "index.html")
+    return FileResponse(settings.STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
 async def health_check(request: Request):
@@ -259,6 +263,54 @@ async def health_check(request: Request):
     )
 
 
+class _InvalidRangeError(ValueError):
+    """Raised when an HTTP Range header is malformed or unsatisfiable."""
+
+
+def _parse_single_range_spec(spec: str, file_size: int) -> tuple[int, int]:
+    """Parse one RFC 9110 byte-range-spec (start-end, start-, or -suffix) against file_size."""
+    if not spec or "-" not in spec or file_size <= 0:
+        raise _InvalidRangeError("Empty or unsatisfiable range.")
+    start_s, sep, end_s = spec.partition("-")
+    if not sep or "-" in end_s:
+        raise _InvalidRangeError("Malformed byte range syntax.")
+    start_s = start_s.strip()
+    end_s = end_s.strip()
+    if not start_s and not end_s:
+        raise _InvalidRangeError("Both range bounds missing.")
+    if (start_s and not start_s.isdigit()) or (end_s and not end_s.isdigit()):
+        raise _InvalidRangeError("Range bounds must be non-negative integers.")
+
+    if not start_s:
+        suffix_len = int(end_s)
+        if suffix_len <= 0:
+            raise _InvalidRangeError("Suffix range must be positive.")
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+        if start >= file_size or start > end:
+            raise _InvalidRangeError("Byte range out of bounds.")
+        end = min(end, file_size - 1)
+    return start, end
+
+
+def _parse_byte_range(range_header: str, file_size: int) -> tuple[int, int]:
+    """Parse an HTTP Range header, validating all specs and returning the first selected range."""
+    raw = range_header.strip()
+    if not raw.lower().startswith("bytes="):
+        raise _InvalidRangeError("Unsupported or malformed Range unit.")
+    range_set = raw[6:].strip()
+    if not range_set:
+        raise _InvalidRangeError("Empty byte range set.")
+    parts = [p.strip() for p in range_set.split(",")]
+    if any(not p for p in parts):
+        raise _InvalidRangeError("Malformed multi-range list.")
+    parsed = [_parse_single_range_spec(part, file_size) for part in parts]
+    return parsed[0]
+
+
 async def serve_upload(request: Request):
     """Serve uploaded media safely, supporting HTTP Range requests for HTML5 video playback."""
     filename = request.path_params["filename"]
@@ -274,13 +326,10 @@ async def serve_upload(request: Request):
     mime_type = mime_type or "application/octet-stream"
 
     range_header = request.headers.get("range")
-    if range_header and range_header.startswith("bytes="):
-        spec = range_header.replace("bytes=", "").split(",")[0].strip()
-        start_s, _, end_s = spec.partition("-")
-        start = int(start_s) if start_s else 0
-        end = int(end_s) if end_s else file_size - 1
-        end = min(end, file_size - 1)
-        if start > end or start >= file_size:
+    if range_header is not None:
+        try:
+            start, end = _parse_byte_range(range_header, file_size)
+        except _InvalidRangeError:
             return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
         chunk_len = end - start + 1
 

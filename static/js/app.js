@@ -376,7 +376,10 @@ async function route() {
     await renderAdminPage(container, state);
   } else if (activeKey === "post" && param) {
     await renderHomePage(container, state, refreshAndRoute);
-    openCommentsModal(param, state, route);
+    const opened = await openCommentsModal(param, state, route);
+    if (!opened && window.location.hash !== "#home") {
+      window.history.replaceState({}, "", "#home");
+    }
   } else {
     document.querySelectorAll("[data-nav='home']").forEach((el) => {
       el.classList.add("active");

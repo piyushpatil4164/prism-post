@@ -5285,6 +5285,291 @@ vm.runInContext(ecoCode, sandbox);
             finally:
                 chk.close()
 
+    def test_33_stage2_1_media_cleanup_range_and_evidence_validation(self):
+        from app.utils import safe_delete_upload_file
+
+        author = _SyncASGIClient(self.app)
+        self.addCleanup(author.close)
+        reg = author.post(
+            "/api/auth/register",
+            json={
+                "username": "s21_media_user",
+                "email": "s21_media_user@example.com",
+                "password": "Password123",
+                "display_name": "Stage 2.1 Media User",
+            },
+        )
+        self.assertEqual(reg.status_code, 201, reg.text)
+
+        # 1. Create post with synthetic MP4 video and verify HTTP Range variants
+        fake_mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2avc1mp41" + bytes(range(64))
+        up = author.post(
+            "/api/posts",
+            data={
+                "caption": "Stage 2.1 video range & cleanup test",
+                "category_id": "cat-traffic",
+                "location_id": "loc-mumbai",
+            },
+            files={"media": ("clip.mp4", fake_mp4, "video/mp4")},
+        )
+        self.assertEqual(up.status_code, 201, up.text)
+        post_vid = up.json()["post"]
+        vid_rel = post_vid["media"][0]["file_path"]
+        vid_url = post_vid["media"][0]["url"]
+        vid_disk = settings.UPLOADS_DIR / Path(vid_rel).name
+        self.assertTrue(vid_disk.is_file())
+        file_size = vid_disk.stat().st_size
+
+        r_full = author.get(vid_url)
+        self.assertEqual(r_full.status_code, 200)
+        self.assertEqual(r_full.headers.get("accept-ranges"), "bytes")
+        self.assertEqual(r_full.content, fake_mp4)
+
+        r_norm = author.get(vid_url, headers={"Range": "bytes=10-25"})
+        self.assertEqual(r_norm.status_code, 206)
+        self.assertEqual(r_norm.headers.get("content-range"), f"bytes 10-25/{file_size}")
+        self.assertEqual(r_norm.content, fake_mp4[10:26])
+
+        r_suffix = author.get(vid_url, headers={"Range": "bytes=-12"})
+        self.assertEqual(r_suffix.status_code, 206)
+        self.assertEqual(r_suffix.headers.get("content-range"), f"bytes {file_size - 12}-{file_size - 1}/{file_size}")
+        self.assertEqual(r_suffix.content, fake_mp4[-12:])
+
+        r_open = author.get(vid_url, headers={"Range": "bytes=20-"})
+        self.assertEqual(r_open.status_code, 206)
+        self.assertEqual(r_open.headers.get("content-range"), f"bytes 20-{file_size - 1}/{file_size}")
+        self.assertEqual(r_open.content, fake_mp4[20:])
+
+        r_multi = author.get(vid_url, headers={"Range": "bytes=0-3, 8-11"})
+        self.assertEqual(r_multi.status_code, 206)
+        self.assertEqual(r_multi.content, fake_mp4[:4])
+
+        for bad_range in [
+            "bytes=abc-def",
+            "bytes=-",
+            "bytes=1-2-3",
+            "bytes=-0",
+            "bytes=50-10",
+            "bytes=99999-",
+            "bytes=0-3, bad-range",
+            "items=0-5",
+            "malformed",
+        ]:
+            r_bad = author.get(vid_url, headers={"Range": bad_range})
+            self.assertEqual(r_bad.status_code, 416, f"Range={bad_range} returned {r_bad.status_code}")
+            self.assertEqual(r_bad.headers.get("content-range"), f"bytes */{file_size}")
+
+        # 2. Evidence endpoint content-type validation (JSON, multipart, invalid JSON -> 400, unsupported -> 415)
+        r_ev_415 = author.post(
+            f"/api/posts/{post_vid['id']}/evidence",
+            content="evidence_text=form+encoded",
+            headers={"Content-Type": "application/x-www-form-urlencoded", "X-CSRF-Token": author.client.cookies.get("prism_csrf", "")},
+        )
+        self.assertEqual(r_ev_415.status_code, 415)
+
+        r_ev_text = author.post(
+            f"/api/posts/{post_vid['id']}/evidence",
+            content="plain text body",
+            headers={"Content-Type": "text/plain", "X-CSRF-Token": author.client.cookies.get("prism_csrf", "")},
+        )
+        self.assertEqual(r_ev_text.status_code, 415)
+
+        r_ev_bad_json = author.post(
+            f"/api/posts/{post_vid['id']}/evidence",
+            content="{broken json",
+            headers={"Content-Type": "application/json", "X-CSRF-Token": author.client.cookies.get("prism_csrf", "")},
+        )
+        self.assertEqual(r_ev_bad_json.status_code, 400)
+
+        r_ev_ok = author.post(
+            f"/api/posts/{post_vid['id']}/evidence",
+            json={"record_type": "evidence", "evidence_text": "Verified dashcam footage"},
+        )
+        self.assertEqual(r_ev_ok.status_code, 201)
+
+        # 3. Physical media cleanup on delete_post (unreferenced removed; shared preserved; failed DB keeps file)
+        # First delete the video post -> file removed
+        del_ok = author.delete(f"/api/posts/{post_vid['id']}")
+        self.assertEqual(del_ok.status_code, 200)
+        self.assertFalse(vid_disk.exists(), "Unreferenced physical video should be deleted after post delete")
+
+        # Shared file referenced by another DB record (e.g., verification_records.media_url) MUST be preserved
+        p_shared = author.post(
+            "/api/posts",
+            data={
+                "caption": "Post with shared PNG reference",
+                "category_id": "cat-traffic",
+                "location_id": "loc-mumbai",
+            },
+            files={"media": ("shared.png", _make_png_bytes((20, 120, 220)), "image/png")},
+        )
+        self.assertEqual(p_shared.status_code, 201)
+        shared_post = p_shared.json()["post"]
+        shared_url = shared_post["media"][0]["url"]
+        shared_disk = settings.UPLOADS_DIR / Path(shared_post["media"][0]["file_path"]).name
+        self.assertTrue(shared_disk.is_file())
+
+        # Create a second post and reference the same image URL in verification_records
+        p_other = author.post(
+            "/api/posts",
+            data={"caption": "Second post referencing evidence", "category_id": "cat-traffic", "location_id": "loc-mumbai"},
+        )
+        other_id = p_other.json()["post"]["id"]
+        with db_session() as conn:
+            conn.execute(
+                """
+                INSERT INTO verification_records (id, post_id, submitted_by, evidence_text, evidence_url, record_type, media_url, media_type)
+                VALUES ('vr-shared-test', ?, ?, 'Shared image reference', '', 'evidence', ?, 'image')
+                """,
+                (other_id, shared_post["author"]["id"], shared_url),
+            )
+
+        self.assertEqual(author.delete(f"/api/posts/{shared_post['id']}").status_code, 200)
+        self.assertTrue(shared_disk.is_file(), "Shared upload file must NOT be deleted while referenced elsewhere")
+        # Clean up synthetic record & file cleanly
+        with db_session() as conn:
+            conn.execute("DELETE FROM verification_records WHERE id = 'vr-shared-test'")
+        shared_disk.unlink(missing_ok=True)
+        author.delete(f"/api/posts/{other_id}")
+
+        # Failed DB transaction before commit must NOT delete physical files
+        p_fail = author.post(
+            "/api/posts",
+            data={"caption": "Post rollback keeps disk file", "category_id": "cat-traffic", "location_id": "loc-mumbai"},
+            files={"media": ("keep.png", _make_png_bytes((15, 180, 90)), "image/png")},
+        )
+        fail_post = p_fail.json()["post"]
+        fail_disk = settings.UPLOADS_DIR / Path(fail_post["media"][0]["file_path"]).name
+        with patch("app.routes_posts.safe_delete_upload_file") as mock_del, \
+             patch("app.routes_posts.is_media_file_referenced", side_effect=sqlite3.OperationalError("simulated db fail")):
+            r_fail = author.delete(f"/api/posts/{fail_post['id']}")
+            self.assertEqual(r_fail.status_code, 500)
+            mock_del.assert_not_called()
+        self.assertTrue(fail_disk.is_file())
+
+        # Cleanup failure (OSError on unlink) logs cleanly without corrupting post deletion
+        with patch.object(Path, "unlink", side_effect=OSError("disk locked")):
+            r_warn = author.delete(f"/api/posts/{fail_post['id']}")
+            self.assertEqual(r_warn.status_code, 200)
+        fail_disk.unlink(missing_ok=True)
+
+        # Unsafe paths & symlinks are rejected cleanly without deleting anything outside UPLOADS_DIR
+        outside_file = Path(_TMP_DIR.name) / "outside_secret.txt"
+        outside_file.write_text("keep me", encoding="utf-8")
+        for unsafe in [
+            "../outside_secret.txt",
+            "uploads/../outside_secret.txt",
+            str(outside_file),
+            "sub/file.png",
+            "uploads\\bad.png",
+            "",
+        ]:
+            self.assertFalse(safe_delete_upload_file(unsafe))
+        with patch.object(Path, "is_symlink", return_value=True):
+            self.assertFalse(safe_delete_upload_file("uploads/sym_target.png"))
+        self.assertTrue(outside_file.is_file())
+
+    def test_34_stage2_1_frontend_cache_deeplink_and_streaming_uploads(self):
+        from starlette.datastructures import Headers, UploadFile
+        from starlette.exceptions import HTTPException as StarletteHTTPException
+        from app.utils import save_uploaded_media
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. Static asset Cache-Control headers & versioned links in index.html
+        r_index = self.client.get("/")
+        self.assertEqual(r_index.status_code, 200)
+        self.assertEqual(r_index.headers.get("cache-control"), "no-cache")
+        self.assertIn("/static/js/app.js?v=stage2.1", r_index.text)
+        self.assertIn("/static/css/styles.css?v=stage2.1", r_index.text)
+
+        for asset in ["/static/js/app.js", "/static/js/pages.js", "/static/css/styles.css"]:
+            r_asset = self.client.get(asset)
+            self.assertEqual(r_asset.status_code, 200)
+            self.assertEqual(r_asset.headers.get("cache-control"), "no-cache")
+            etag = r_asset.headers.get("etag")
+            self.assertTrue(etag)
+            r_304 = self.client.get(asset, headers={"If-None-Match": etag})
+            self.assertEqual(r_304.status_code, 304)
+
+        r_vendor = self.client.get("/static/vendor/leaflet/leaflet.js")
+        self.assertEqual(r_vendor.status_code, 200)
+        self.assertEqual(r_vendor.headers.get("cache-control"), "public, max-age=86400")
+
+        # 2. Backup dashboard uses real API field names (last_success_at / last_attempt_at / modified_at)
+        pages_js = (root / "static" / "js" / "pages.js").read_text(encoding="utf-8")
+        self.assertIn("bh.last_success_at || bh.last_attempt_at", pages_js)
+        self.assertIn("b.modified_at || b.created_at", pages_js)
+
+        # 3. Invalid post deep-link handling in app.js & components.js + 404 backend check
+        app_js = (root / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        components_js = (root / "static" / "js" / "components.js").read_text(encoding="utf-8")
+        self.assertIn("const opened = await openCommentsModal(param, state, route);", app_js)
+        self.assertIn('window.history.replaceState({}, "", "#home")', app_js)
+        self.assertIn("closeModal();\n    showToast(", components_js)
+        self.assertEqual(self.client.get("/api/posts/nonexistent-deep-link-999").status_code, 404)
+
+        # 4. Streaming upload limits & partial .tmp cleanup in save_uploaded_media
+        class _ChunkedDummyUpload(UploadFile):
+            def __init__(self, chunks: list[bytes], filename: str, content_type: str):
+                super().__init__(
+                    io.BytesIO(b""),
+                    filename=filename,
+                    headers=Headers({"content-type": content_type}),
+                )
+                self._chunks = list(chunks)
+                self.reads = 0
+
+            async def read(self, size: int = -1) -> bytes:
+                self.reads += 1
+                if not self._chunks:
+                    return b""
+                return self._chunks.pop(0)
+
+        mp4_head = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom" + b"\x00" * 40
+        runner = asyncio.Runner()
+        try:
+            # Oversized video stops reading chunks mid-stream and leaves zero .upload.tmp files
+            with patch.object(settings, "MAX_VIDEO_BYTES", 100):
+                oversized_video = _ChunkedDummyUpload(
+                    [mp4_head, b"A" * 80, b"B" * 80],
+                    "too_big.mp4",
+                    "video/mp4",
+                )
+                with self.assertRaises(StarletteHTTPException) as ctx:
+                    runner.run(save_uploaded_media(oversized_video))
+                self.assertEqual(ctx.exception.status_code, 400)
+                self.assertIn("50 MB", ctx.exception.detail)
+                self.assertLess(oversized_video.reads, 3, "Streaming limit must abort before reading trailing chunks")
+
+            # Spoofed video stops at first chunk and leaves zero .upload.tmp files
+            spoof_video = _ChunkedDummyUpload(
+                [b"<html><script>alert(1)</script></html>" + b"\x00" * 16, b"Z" * 128],
+                "spoof.mp4",
+                "video/mp4",
+            )
+            with self.assertRaises(StarletteHTTPException) as ctx2:
+                runner.run(save_uploaded_media(spoof_video))
+            self.assertEqual(ctx2.exception.status_code, 400)
+            self.assertEqual(spoof_video.reads, 1, "Invalid video signature must abort immediately")
+
+            # Oversized image aborts before reading remaining chunks
+            with patch.object(settings, "MAX_IMAGE_BYTES", 50):
+                oversized_img = _ChunkedDummyUpload(
+                    [b"\x89PNG\r\n\x1a\n" + b"0" * 30, b"1" * 40, b"2" * 40],
+                    "big.png",
+                    "image/png",
+                )
+                with self.assertRaises(StarletteHTTPException) as ctx3:
+                    runner.run(save_uploaded_media(oversized_img))
+                self.assertEqual(ctx3.exception.status_code, 400)
+                self.assertLess(oversized_img.reads, 3)
+
+            tmp_leftovers = list(settings.UPLOADS_DIR.glob("*.upload.tmp"))
+            self.assertEqual(tmp_leftovers, [], f"Leftover temp upload files found: {tmp_leftovers}")
+        finally:
+            runner.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
