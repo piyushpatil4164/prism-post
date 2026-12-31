@@ -1,4 +1,4 @@
-import { apiFetch, esc, timeAgo, uploadWithProgress } from "./api.js";
+import { apiFetch, esc, timeAgo, uploadWithProgress } from "./api.js?v=stage2.1.1";
 import {
   avatarHtml,
   closeModal,
@@ -21,7 +21,7 @@ import {
   SUBCATEGORY_PRESETS,
   verificationBadgeHtml,
   verificationLabelText,
-} from "./components.js";
+} from "./components.js?v=stage2.1.1";
 
 export function bindPostInteractions(container, state, reloadFn) {
   container.querySelectorAll("[data-lightbox]").forEach((img) => {

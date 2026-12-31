@@ -5480,8 +5480,8 @@ vm.runInContext(ecoCode, sandbox);
         r_index = self.client.get("/")
         self.assertEqual(r_index.status_code, 200)
         self.assertEqual(r_index.headers.get("cache-control"), "no-cache")
-        self.assertIn("/static/js/app.js?v=stage2.1", r_index.text)
-        self.assertIn("/static/css/styles.css?v=stage2.1", r_index.text)
+        self.assertIn("/static/js/app.js?v=stage2.1.1", r_index.text)
+        self.assertIn("/static/css/styles.css?v=stage2.1.1", r_index.text)
 
         for asset in ["/static/js/app.js", "/static/js/pages.js", "/static/css/styles.css"]:
             r_asset = self.client.get(asset)
@@ -5569,6 +5569,81 @@ vm.runInContext(ecoCode, sandbox);
             self.assertEqual(tmp_leftovers, [], f"Leftover temp upload files found: {tmp_leftovers}")
         finally:
             runner.close()
+
+    def test_35_stage2_1_1_es_module_version_consistency(self):
+        from urllib.parse import parse_qs, urlparse
+
+        root = Path(__file__).resolve().parent.parent
+        js_root = (root / "static" / "js").resolve()
+
+        r_index = self.client.get("/")
+        self.assertEqual(r_index.status_code, 200)
+        html_disk = (root / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(r_index.text.replace("\r\n", "\n"), html_disk.replace("\r\n", "\n"))
+
+        entry_js_m = re.search(r'<script\s+type="module"\s+src="(/static/js/app\.js\?v=([^"]+))"', r_index.text)
+        self.assertIsNotNone(entry_js_m, "Missing versioned ES module entry script in index.html")
+        entry_url, entry_version = entry_js_m.group(1), entry_js_m.group(2)
+        self.assertEqual(entry_version, "stage2.1.1")
+
+        entry_css_m = re.search(r'<link\s+rel="stylesheet"\s+href="/static/css/styles\.css\?v=([^"]+)"', r_index.text)
+        self.assertIsNotNone(entry_css_m, "Missing versioned styles.css link in index.html")
+        self.assertEqual(entry_css_m.group(1), entry_version)
+
+        # Vendor Leaflet remains at its pinned library version
+        self.assertIn("/static/vendor/leaflet/leaflet.js?v=1.9.4", r_index.text)
+        self.assertIn("/static/vendor/leaflet/leaflet.css?v=1.9.4", r_index.text)
+
+        # Match genuine ES module import/export specifiers and dynamic import() calls
+        es_import_re = re.compile(
+            r"""(?:^|;\s*)(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?(["'])([^"']+)\1"""
+            r"""|\bimport\s*\(\s*(["'])([^"']+)\3\s*\)""",
+            re.MULTILINE,
+        )
+
+        versioned_urls: set[str] = {entry_url}
+        js_files = sorted(js_root.rglob("*.js"))
+        self.assertGreaterEqual(len(js_files), 5)
+
+        for js_file in js_files:
+            # Strip comments/template backtick literals to avoid false positives on unrelated text
+            raw_src = js_file.read_text(encoding="utf-8")
+            stripped_src = re.sub(r"`(?:\\.|[^`\\])*`|/\*[\s\S]*?\*/|//[^\n]*", "", raw_src)
+            matches = es_import_re.findall(stripped_src)
+            for _, static_spec, _, dyn_spec in matches:
+                spec = static_spec or dyn_spec
+                parsed = urlparse(spec)
+                # Only validate internal relative or /static/js/ module imports
+                if not (spec.startswith("./") or spec.startswith("../") or parsed.path.startswith("/static/js/")):
+                    continue
+                qs = parse_qs(parsed.query)
+                self.assertEqual(
+                    qs.get("v"),
+                    [entry_version],
+                    f"{js_file.name}: internal ES module import {spec!r} must carry ?v={entry_version}",
+                )
+                if parsed.path.startswith("/static/js/"):
+                    target_path = (root / parsed.path.lstrip("/")).resolve()
+                    req_url = spec
+                else:
+                    target_path = (js_file.parent / parsed.path).resolve()
+                    rel_static = target_path.relative_to((root / "static").resolve()).as_posix()
+                    req_url = f"/static/{rel_static}?v={entry_version}"
+
+                self.assertTrue(target_path.is_relative_to(js_root), f"Import escapes static/js: {spec}")
+                self.assertTrue(target_path.is_file(), f"Imported module target does not exist: {target_path}")
+                versioned_urls.add(req_url)
+
+        self.assertEqual(len(versioned_urls), len(js_files))
+
+        for ver_url in sorted(versioned_urls):
+            r_ok = self.client.get(ver_url)
+            self.assertEqual(r_ok.status_code, 200, f"Failed fetching {ver_url}")
+            self.assertEqual(r_ok.headers.get("cache-control"), "no-cache", f"Missing no-cache on {ver_url}")
+            etag = r_ok.headers.get("etag")
+            self.assertTrue(etag, f"Missing ETag on {ver_url}")
+            r_304 = self.client.get(ver_url, headers={"If-None-Match": etag})
+            self.assertEqual(r_304.status_code, 304, f"Expected 304 Not Modified on {ver_url}")
 
 
 if __name__ == "__main__":

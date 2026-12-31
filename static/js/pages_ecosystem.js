@@ -1,4 +1,4 @@
-import { apiFetch, esc, timeAgo, uploadWithProgress } from "./api.js";
+import { apiFetch, esc, timeAgo, uploadWithProgress } from "./api.js?v=stage2.1.1";
 import {
   avatarHtml,
   closeModal,
@@ -11,8 +11,8 @@ import {
   renderPostCard,
   showToast,
   verificationBadgeHtml,
-} from "./components.js";
-import { bindPostInteractions, renderExplorePage } from "./pages.js";
+} from "./components.js?v=stage2.1.1";
+import { bindPostInteractions, renderExplorePage } from "./pages.js?v=stage2.1.1";
 
 /* ---------------- 1. PRISM MAP ---------------- */
 

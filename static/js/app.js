@@ -1,4 +1,4 @@
-import { apiFetch, esc } from "./api.js";
+import { apiFetch, esc } from "./api.js?v=stage2.1.1";
 import {
   avatarHtml,
   closeLightbox,
@@ -8,7 +8,7 @@ import {
   openCommentsModal,
   openCreatePostModal,
   showToast,
-} from "./components.js";
+} from "./components.js?v=stage2.1.1";
 import {
   renderAdminPage,
   renderCategoriesPage,
@@ -19,13 +19,13 @@ import {
   renderNotificationsPage,
   renderProfilePage,
   renderSearchPage,
-} from "./pages.js";
+} from "./pages.js?v=stage2.1.1";
 import {
   renderCommunitiesPage,
   renderLiveStoriesPage,
   renderMyLocationsPage,
   renderPrismMapPage,
-} from "./pages_ecosystem.js";
+} from "./pages_ecosystem.js?v=stage2.1.1";
 
 const state = {
   user: null,
